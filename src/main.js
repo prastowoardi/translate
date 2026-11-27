@@ -9,6 +9,7 @@ const {
   nativeImage,
   screen,
   shell,
+  systemPreferences,
 } = require('electron');
 const path = require('path');
 const { execFile } = require('child_process');
@@ -29,6 +30,8 @@ let tray = null;
 let isPinned = false;
 let hoverHideTimer = null;
 let lastBlurHideAt = 0;
+let lastPopupOpenAt = 0;
+let focusGuardTimer = null;
 let clipboardWatcher = null;
 let lastObservedClipboard = '';
 let ignoreNextClipboardChange = false;
@@ -97,22 +100,29 @@ function createTrayIcon() {
 function positionWindowNearTrayOrCursor(win, useTrayBounds = false) {
   const { width, height } = win.getBounds();
   const trayBounds = useTrayBounds && tray ? tray.getBounds() : null;
-  const anchor =
-    trayBounds && trayBounds.width > 0
-      ? {
-          x: Math.round(trayBounds.x + trayBounds.width / 2),
-          y: isMac ? trayBounds.y + trayBounds.height + 6 : trayBounds.y - height - 6,
-        }
-      : screen.getCursorScreenPoint();
+  const hasTrayBounds = Boolean(trayBounds && trayBounds.width > 0 && trayBounds.height > 0);
 
-  const display = screen.getDisplayNearestPoint(anchor);
+  const cursorOrTrayPoint = hasTrayBounds
+    ? {
+        x: Math.round(trayBounds.x + trayBounds.width / 2),
+        y: Math.round(trayBounds.y + trayBounds.height / 2),
+      }
+    : screen.getCursorScreenPoint();
+
+  const display = screen.getDisplayNearestPoint(cursorOrTrayPoint);
   const work = display.workArea;
 
-  let x = Math.round(anchor.x - width / 2);
-  let y = trayBounds && trayBounds.width > 0 ? anchor.y : Math.round(anchor.y + 16);
+  let x = Math.round(cursorOrTrayPoint.x - width / 2);
+  let y;
 
-  if (y + height > work.y + work.height) {
-    y = Math.round(anchor.y - height - 16);
+  if (hasTrayBounds) {
+    const isNearTop = trayBounds.y < display.bounds.y + display.bounds.height / 2;
+    y = isNearTop ? trayBounds.y + trayBounds.height + 6 : trayBounds.y - height - 6;
+  } else {
+    y = Math.round(cursorOrTrayPoint.y + 16);
+    if (y + height > work.y + work.height) {
+      y = Math.round(cursorOrTrayPoint.y - height - 16);
+    }
   }
 
   x = Math.max(work.x + 8, Math.min(x, work.x + work.width - width - 8));
@@ -145,13 +155,37 @@ function createMainWindow() {
 
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 
-  mainWindow.on('blur', () => {
-    setTimeout(() => {
-      if (!isPinned && mainWindow && mainWindow.isVisible() && !mainWindow.isFocused()) {
-        lastBlurHideAt = Date.now();
-        mainWindow.hide();
+  function hideOnOutsideFocusLoss() {
+    if (!isPinned && mainWindow && mainWindow.isVisible() && !mainWindow.isFocused()) {
+      lastBlurHideAt = Date.now();
+      mainWindow.hide();
+    }
+  }
+
+  function stopFocusGuard() {
+    if (focusGuardTimer) {
+      clearInterval(focusGuardTimer);
+      focusGuardTimer = null;
+    }
+  }
+
+  function startFocusGuard() {
+    stopFocusGuard();
+    focusGuardTimer = setInterval(() => {
+      if (!mainWindow || !mainWindow.isVisible()) {
+        stopFocusGuard();
+        return;
       }
-    }, 40);
+      if (Date.now() - lastPopupOpenAt < 250) return;
+      hideOnOutsideFocusLoss();
+    }, 120);
+  }
+
+  mainWindow.on('show', startFocusGuard);
+  mainWindow.on('hide', stopFocusGuard);
+
+  mainWindow.on('blur', () => {
+    setTimeout(hideOnOutsideFocusLoss, 30);
   });
 
   mainWindow.on('close', (event) => {
@@ -162,28 +196,42 @@ function createMainWindow() {
   });
 }
 
-function tryCopySelection() {
-  // Brief delay lets modifier keys (Alt/Option/Shift) release before simulating Cmd+C / Ctrl+C
+const MAC_SELECTION_SCRIPT = path.join(__dirname, '..', 'scripts', 'mac_selection.py');
+
+function runMacHelper(arg) {
   return new Promise((resolve) => {
-    setTimeout(() => {
-      if (isMac) {
-        execFile(
-          'osascript',
-          ['-e', 'tell application "System Events" to keystroke "c" using command down'],
-          { timeout: 1000 },
-          () => setTimeout(resolve, 130)
-        );
-      } else if (isWin) {
+    execFile('python3', [MAC_SELECTION_SCRIPT, arg], { timeout: 1200 }, (err, stdout) => {
+      if (err) {
+        resolve('');
+        return;
+      }
+      resolve(stdout || '');
+    });
+  });
+}
+
+function tryCopySelection() {
+  return new Promise((resolve) => {
+    if (isMac) {
+      runMacHelper('copy').then(() => setTimeout(resolve, 140));
+    } else if (isWin) {
+      setTimeout(() => {
         execFile(
           'powershell',
-          ['-NoProfile', '-Command', 'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait("^c")'],
-          { timeout: 1200 },
+          [
+            '-NoProfile',
+            '-WindowStyle',
+            'Hidden',
+            '-Command',
+            "(New-Object -ComObject WScript.Shell).SendKeys('^c')",
+          ],
+          { timeout: 3000, windowsHide: true },
           () => setTimeout(resolve, 150)
         );
-      } else {
-        resolve();
-      }
-    }, 140);
+      }, 180);
+    } else {
+      resolve();
+    }
   });
 }
 
@@ -220,6 +268,23 @@ function syncClipboardWatcher() {
 }
 
 async function captureSelectedText() {
+  if (isMac) {
+    const trusted = systemPreferences.isTrustedAccessibilityClient(false);
+    if (!trusted) {
+      // Trigger macOS Accessibility prompt so user can allow Electron once
+      systemPreferences.isTrustedAccessibilityClient(true);
+      return {
+        text: '',
+        warning: 'Aktifkan izin Accessibility untuk Electron di System Settings → Privacy & Security → Accessibility agar teks diblok otomatis terbaca.',
+      };
+    }
+
+    const axText = (await runMacHelper('ax')).trim();
+    if (axText) {
+      return { text: axText, warning: '' };
+    }
+  }
+
   const formats = clipboard.availableFormats();
   const hasNonText = formats.some((f) => !f.startsWith('text/'));
   const prevText = clipboard.readText();
@@ -227,7 +292,7 @@ async function captureSelectedText() {
   if (hasNonText) {
     await tryCopySelection();
     const after = clipboard.readText();
-    return after && after !== prevText ? after : '';
+    return { text: after && after !== prevText ? after : '', warning: '' };
   }
 
   const sentinel = `__moon_sel_${Date.now()}__`;
@@ -240,14 +305,14 @@ async function captureSelectedText() {
 
   if (after && after !== sentinel) {
     lastObservedClipboard = after;
-    return after;
+    return { text: after, warning: '' };
   }
 
-  // Nothing was selected or Accessibility permission blocked Cmd+C: restore previous clipboard
+  // Nothing was selected: restore previous clipboard
   ignoreNextClipboardChange = true;
   lastObservedClipboard = prevText || '';
   clipboard.writeText(prevText || '');
-  return '';
+  return { text: '', warning: '' };
 }
 
 async function openPopup({ mode = 'read', captureSelection = false, autoTranslate = false, fromTray = false } = {}) {
@@ -255,27 +320,34 @@ async function openPopup({ mode = 'read', captureSelection = false, autoTranslat
 
   const settings = store.getSettings();
   let initialText = '';
+  let warning = '';
 
   if (mode === 'read') {
     if (captureSelection && settings.autoCopySelection) {
-      initialText = await captureSelectedText();
+      const captured = await captureSelectedText();
+      initialText = captured.text;
+      warning = captured.warning;
     }
     if (!initialText && settings.autoReadClipboard) {
       initialText = clipboard.readText() || '';
     }
   }
 
+  lastPopupOpenAt = Date.now();
   positionWindowNearTrayOrCursor(mainWindow, fromTray);
+  mainWindow.show();
   if (isMac) {
     app.focus({ steal: true });
+  } else if (isWin) {
+    mainWindow.moveTop();
   }
-  mainWindow.show();
   mainWindow.focus();
 
   mainWindow.webContents.send('popup:opened', {
     mode,
     text: initialText.trim(),
     autoTranslate: autoTranslate && Boolean(initialText.trim()),
+    warning,
   });
 }
 
@@ -318,11 +390,12 @@ function applyLoginItemSetting(enabled) {
   try {
     const appPath = app.getAppPath();
     const isPackaged = app.isPackaged;
+    const devArg = isWin ? `"${appPath}"` : appPath;
     app.setLoginItemSettings({
       openAtLogin: Boolean(enabled),
       openAsHidden: true,
       path: process.execPath,
-      args: isPackaged ? [] : [appPath],
+      args: isPackaged ? [] : [devArg],
     });
   } catch {
     // Ignore on platforms/environments where login item registration is unsupported
@@ -443,8 +516,8 @@ function setupIpc() {
     if (!mainWindow) return;
     const bounds = mainWindow.getBounds();
     const nextW = Math.max(340, Math.min(540, Math.round(width || bounds.width)));
-    const nextH = Math.max(220, Math.min(620, Math.round(height || bounds.height)));
-    mainWindow.setSize(nextW, nextH, true);
+    const nextH = Math.max(200, Math.min(620, Math.round(height || bounds.height)));
+    mainWindow.setSize(nextW, nextH, isMac);
   });
 
   ipcMain.handle('app:open-external', async (_event, url) => {
@@ -479,7 +552,7 @@ app.whenReady().then(() => {
 
   // Open on tray hover when enabled in settings
   const handleTrayHover = () => {
-    if (Date.now() - lastBlurHideAt < 450) return;
+    if (Date.now() - lastBlurHideAt < 700) return;
     const s = store.getSettings();
     const hoverEnabled = s.openOnTrayHover !== undefined ? s.openOnTrayHover : DEFAULT_SETTINGS_FALLBACK.openOnTrayHover;
     if (!hoverEnabled) return;
@@ -489,7 +562,11 @@ app.whenReady().then(() => {
     }
   };
 
-  tray.on('mouse-enter', handleTrayHover);
+  if (isMac) {
+    tray.on('mouse-enter', handleTrayHover);
+  } else if (isWin) {
+    tray.on('mouse-move', handleTrayHover);
+  }
 
   tray.on('right-click', () => {
     tray.popUpContextMenu(buildTrayMenu());
@@ -504,6 +581,9 @@ app.whenReady().then(() => {
   registerShortcuts(settings);
   syncClipboardWatcher();
   applyLoginItemSetting(settings.launchAtLogin);
+  if (isMac) {
+    console.log('macOS Accessibility trusted:', systemPreferences.isTrustedAccessibilityClient(false));
+  }
 });
 
 for (const sig of ['SIGINT', 'SIGTERM']) {
@@ -514,6 +594,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
 }
 
 app.on('will-quit', () => {
+  if (focusGuardTimer) clearInterval(focusGuardTimer);
   if (clipboardWatcher) clearInterval(clipboardWatcher);
   globalShortcut.unregisterAll();
 });

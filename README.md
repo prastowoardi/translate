@@ -15,6 +15,8 @@ Aplikasi floating translator lintas platform (**macOS & Windows**) untuk kebutuh
 ## Cara Menjalankan
 ```bash
 npm install
+# Jika binary Electron belum terunduh (misal pada npm 12+):
+node node_modules/electron/install.js
 npm start
 ```
 

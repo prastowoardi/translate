@@ -653,7 +653,7 @@ async function init() {
   attachEvents();
   syncWindowSize();
 
-  window.translateApi.onPopupOpened(({ text, autoTranslate }) => {
+  window.translateApi.onPopupOpened(({ text, autoTranslate, warning }) => {
     switchView('translator');
     setDrawerOpen(false, { sticky: true });
     applyDefaultLanguages();
@@ -668,7 +668,7 @@ async function init() {
       el.explanationBox.classList.add('hidden');
       state.lastTranslation = '';
       state.lastResultMeta = null;
-      showError('');
+      showError(warning || '');
     }
 
     syncWindowSize();
