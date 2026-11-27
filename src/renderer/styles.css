@@ -556,7 +556,8 @@ body {
 
 .subview-actions {
   display: flex;
-  gap: 6px;
+  align-items: center;
+  gap: 8px;
 }
 
 .history-list {

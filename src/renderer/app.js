@@ -77,12 +77,13 @@ const el = {
   chkAutoCopySelection: document.getElementById('chkAutoCopySelection'),
   chkAutoReadClipboard: document.getElementById('chkAutoReadClipboard'),
   selectTheme: document.getElementById('selectTheme'),
-  btnSaveSettings: document.getElementById('btnSaveSettings'),
   settingsSavedMsg: document.getElementById('settingsSavedMsg'),
 };
 
 let drawerHoverTimer = null;
 let typeTranslateTimer = null;
+let settingsSaveTimer = null;
+let settingsMsgTimer = null;
 
 function syncWindowSize() {
   if (state.currentView === 'settings' || state.currentView === 'history') {
@@ -351,6 +352,37 @@ function renderHistory() {
   });
 }
 
+async function saveAllSettings(msg = 'Tersimpan') {
+  const res = await window.translateApi.saveSettings({
+    geminiApiKey: el.inpGeminiKey.value.trim(),
+    geminiModel: el.inpGeminiModel.value.trim() || 'gemini-flash-lite-latest',
+    shortcutTranslate: el.inpShortcutRead.value.trim() || 'Alt+Shift+T',
+    launchAtLogin: el.chkLaunchAtLogin.checked,
+    autoTranslateOnType: el.chkAutoTranslateOnType.checked,
+    autoTranslateOnCopy: el.chkAutoTranslateOnCopy.checked,
+    openOnTrayHover: el.chkOpenOnTrayHover.checked,
+    autoCopySelection: el.chkAutoCopySelection.checked,
+    autoReadClipboard: el.chkAutoReadClipboard.checked,
+    theme: el.selectTheme.value,
+    languages: state.settings.languages,
+  });
+
+  state.settings = res.settings;
+  applyTheme(state.settings.theme);
+  renderEnginePills();
+  renderLanguageControls();
+
+  el.settingsSavedMsg.textContent =
+    res.shortcutWarnings && res.shortcutWarnings.length > 0
+      ? res.shortcutWarnings[0]
+      : msg;
+
+  clearTimeout(settingsMsgTimer);
+  settingsMsgTimer = setTimeout(() => {
+    el.settingsSavedMsg.textContent = '';
+  }, 1800);
+}
+
 function renderSettingsLanguageLists() {
   const active = state.settings.languages || [];
   el.activeLanguagesList.innerHTML = '';
@@ -369,7 +401,7 @@ function renderSettingsLanguageLists() {
       rmBtn.addEventListener('click', () => {
         state.settings.languages = state.settings.languages.filter((l) => l.code !== lang.code);
         renderSettingsLanguageLists();
-        renderLanguageControls();
+        saveAllSettings();
       });
       tag.appendChild(rmBtn);
     }
@@ -590,7 +622,7 @@ function attachEvents() {
     if (!found) return;
     state.settings.languages.push({ ...found });
     renderSettingsLanguageLists();
-    renderLanguageControls();
+    saveAllSettings();
   });
 
   el.btnAddCustomLang.addEventListener('click', () => {
@@ -602,35 +634,35 @@ function attachEvents() {
     if (!state.settings.languages.some((l) => l.code.toLowerCase() === code.toLowerCase())) {
       state.settings.languages.push({ name, nativeName: name, code, short });
       renderSettingsLanguageLists();
-      renderLanguageControls();
+      saveAllSettings();
     }
     el.inpCustomLangName.value = '';
     el.inpCustomLangCode.value = '';
     el.inpCustomLangShort.value = '';
   });
 
-  el.btnSaveSettings.addEventListener('click', async () => {
-    const res = await window.translateApi.saveSettings({
-      geminiApiKey: el.inpGeminiKey.value.trim(),
-      geminiModel: el.inpGeminiModel.value.trim() || 'gemini-flash-lite-latest',
-      shortcutTranslate: el.inpShortcutRead.value.trim() || 'Alt+Shift+T',
-      launchAtLogin: el.chkLaunchAtLogin.checked,
-      autoTranslateOnType: el.chkAutoTranslateOnType.checked,
-      autoTranslateOnCopy: el.chkAutoTranslateOnCopy.checked,
-      openOnTrayHover: el.chkOpenOnTrayHover.checked,
-      autoCopySelection: el.chkAutoCopySelection.checked,
-      autoReadClipboard: el.chkAutoReadClipboard.checked,
-      theme: el.selectTheme.value,
-      languages: state.settings.languages,
-    });
+  [
+    el.chkLaunchAtLogin,
+    el.chkAutoTranslateOnType,
+    el.chkAutoTranslateOnCopy,
+    el.chkOpenOnTrayHover,
+    el.chkAutoCopySelection,
+    el.chkAutoReadClipboard,
+    el.selectTheme,
+    el.inpShortcutRead,
+  ].forEach((ctrl) => {
+    ctrl.addEventListener('change', () => saveAllSettings());
+  });
 
-    state.settings = res.settings;
-    applyTheme(state.settings.theme);
-    renderLanguageControls();
-    el.settingsSavedMsg.textContent =
-      res.shortcutWarnings && res.shortcutWarnings.length > 0
-        ? `Tersimpan (${res.shortcutWarnings[0]})`
-        : 'Tersimpan!';
+  [el.inpGeminiKey, el.inpGeminiModel].forEach((inp) => {
+    inp.addEventListener('input', () => {
+      clearTimeout(settingsSaveTimer);
+      settingsSaveTimer = setTimeout(() => saveAllSettings(), 450);
+    });
+    inp.addEventListener('change', () => {
+      clearTimeout(settingsSaveTimer);
+      saveAllSettings();
+    });
   });
 
   document.addEventListener('keydown', (e) => {
