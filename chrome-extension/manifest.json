@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "Translate Web",
+  "version": "1.0.0",
+  "description": "Blok teks di browser (WhatsApp Web, Telegram Web, artikel) dan popup terjemahan Gemini langsung muncul di sebelah teks.",
+  "permissions": ["storage"],
+  "host_permissions": [
+    "https://generativelanguage.googleapis.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Translate Web"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
