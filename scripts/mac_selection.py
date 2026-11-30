@@ -9,8 +9,19 @@ cf = ctypes.cdll.LoadLibrary('/System/Library/Frameworks/CoreFoundation.framewor
 
 kCFStringEncodingUTF8 = 0x08000100
 kCGHIDEventTap = 0
+kCGSessionEventTap = 1
+kCGEventSourceStatePrivate = -1
 kCGEventSourceStateHIDSystemState = 1
-kCGEventFlagMaskCommand = 0x100000
+kCGEventFlagMaskShift = 0x00020000
+kCGEventFlagMaskControl = 0x00040000
+kCGEventFlagMaskAlternate = 0x00080000
+kCGEventFlagMaskCommand = 0x00100000
+MODIFIER_MASK = (
+    kCGEventFlagMaskShift
+    | kCGEventFlagMaskControl
+    | kCGEventFlagMaskAlternate
+    | kCGEventFlagMaskCommand
+)
 KEY_C = 8
 KEY_V = 9
 NSApplicationActivateIgnoringOtherApps = 1 << 1
@@ -36,6 +47,8 @@ app_services.AXUIElementCopyAttributeValue.restype = ctypes.c_int32
 
 cg.CGEventSourceCreate.argtypes = [ctypes.c_int32]
 cg.CGEventSourceCreate.restype = ctypes.c_void_p
+cg.CGEventSourceFlagsState.argtypes = [ctypes.c_int32]
+cg.CGEventSourceFlagsState.restype = ctypes.c_uint64
 cg.CGEventCreateKeyboardEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_bool]
 cg.CGEventCreateKeyboardEvent.restype = ctypes.c_void_p
 cg.CGEventSetFlags.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
@@ -79,16 +92,28 @@ def read_ax_selected_text():
     return result
 
 
+def wait_for_modifiers_release(timeout=0.55):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        flags = cg.CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState)
+        if (flags & MODIFIER_MASK) == 0:
+            return True
+        time.sleep(0.015)
+    return (cg.CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & MODIFIER_MASK) == 0
+
+
 def send_cmd_key(keycode):
-    source = cg.CGEventSourceCreate(kCGEventSourceStateHIDSystemState)
+    clean = wait_for_modifiers_release(0.55)
+    source = cg.CGEventSourceCreate(kCGEventSourceStatePrivate)
+    tap = kCGHIDEventTap if clean else kCGSessionEventTap
     ev_down = cg.CGEventCreateKeyboardEvent(source, keycode, True)
     ev_up = cg.CGEventCreateKeyboardEvent(source, keycode, False)
     try:
         cg.CGEventSetFlags(ev_down, kCGEventFlagMaskCommand)
         cg.CGEventSetFlags(ev_up, kCGEventFlagMaskCommand)
-        cg.CGEventPost(kCGHIDEventTap, ev_down)
+        cg.CGEventPost(tap, ev_down)
         time.sleep(0.02)
-        cg.CGEventPost(kCGHIDEventTap, ev_up)
+        cg.CGEventPost(tap, ev_up)
     finally:
         if ev_down:
             cf.CFRelease(ev_down)

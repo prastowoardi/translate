@@ -36,12 +36,6 @@ npm start
 
 > Catatan macOS: Jika ingin fitur *auto-copy teks yang diblok* saat menekan shortcut bekerja di semua aplikasi, izinkan akses **Accessibility** untuk Electron/Translate di *System Settings → Privacy & Security → Accessibility*. Alternatif tanpa izin Accessibility: aktifkan mode **⚡ Auto-popup saat Copy** di titlebar/Settings, lalu cukup tekan `Cmd+C` (`Ctrl+C`) di Telegram, WhatsApp, atau aplikasi mana saja agar popup langsung muncul & menerjemahkan.
 
-## Chrome Extension Pendamping (`chrome-extension/`)
-Khusus di browser (Chrome/Edge, misal WhatsApp Web, Telegram Web, Slack Web, artikel):
-1. Buka `chrome://extensions` → aktifkan **Developer mode**
-2. Klik **Load unpacked** → pilih folder `Translate/chrome-extension`
-3. Sekarang tiap kali kamu **blok teks** di website/web messenger, tombol/popup translate langsung muncul tepat di sebelah teks yang diblok!
-
 ## Build Installer (.dmg Mac / .exe Windows)
 Install `electron-builder` sebagai devDependency (`npm install -D electron-builder`), lalu jalankan:
 - **macOS:** `npm run build:mac`
