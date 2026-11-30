@@ -97,6 +97,18 @@ function createTrayIcon() {
   return image.resize({ width: 18, height: 18 });
 }
 
+function clampBoundsToWorkArea(bounds) {
+  const display = screen.getDisplayMatching(bounds);
+  const work = display.workArea;
+  const maxW = Math.min(540, Math.max(340, work.width - 16));
+  const maxH = Math.min(620, Math.max(200, work.height - 16));
+  const width = Math.max(340, Math.min(maxW, Math.round(bounds.width)));
+  const height = Math.max(200, Math.min(maxH, Math.round(bounds.height)));
+  const x = Math.max(work.x + 8, Math.min(Math.round(bounds.x), work.x + work.width - width - 8));
+  const y = Math.max(work.y + 8, Math.min(Math.round(bounds.y), work.y + work.height - height - 8));
+  return { x, y, width, height };
+}
+
 function positionWindowNearTrayOrCursor(win, useTrayBounds = false) {
   const { width, height } = win.getBounds();
   const trayBounds = useTrayBounds && tray ? tray.getBounds() : null;
@@ -112,7 +124,7 @@ function positionWindowNearTrayOrCursor(win, useTrayBounds = false) {
   const display = screen.getDisplayNearestPoint(cursorOrTrayPoint);
   const work = display.workArea;
 
-  let x = Math.round(cursorOrTrayPoint.x - width / 2);
+  const x = Math.round(cursorOrTrayPoint.x - width / 2);
   let y;
 
   if (hasTrayBounds) {
@@ -125,10 +137,8 @@ function positionWindowNearTrayOrCursor(win, useTrayBounds = false) {
     }
   }
 
-  x = Math.max(work.x + 8, Math.min(x, work.x + work.width - width - 8));
-  y = Math.max(work.y + 8, Math.min(y, work.y + work.height - height - 8));
-
-  win.setPosition(x, y, false);
+  const clamped = clampBoundsToWorkArea({ x, y, width, height });
+  win.setPosition(clamped.x, clamped.y, false);
 }
 
 function createMainWindow() {
@@ -515,9 +525,13 @@ function setupIpc() {
   ipcMain.handle('app:resize-window', (_event, { width, height }) => {
     if (!mainWindow) return;
     const bounds = mainWindow.getBounds();
-    const nextW = Math.max(340, Math.min(540, Math.round(width || bounds.width)));
-    const nextH = Math.max(200, Math.min(620, Math.round(height || bounds.height)));
-    mainWindow.setSize(nextW, nextH, isMac);
+    const clamped = clampBoundsToWorkArea({
+      x: bounds.x,
+      y: bounds.y,
+      width: width || bounds.width,
+      height: height || bounds.height,
+    });
+    mainWindow.setBounds(clamped, isMac && mainWindow.isVisible());
   });
 
   ipcMain.handle('app:open-external', async (_event, url) => {

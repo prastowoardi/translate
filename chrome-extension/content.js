@@ -62,6 +62,7 @@
       .card {
         width: 310px;
         max-width: calc(100vw - 20px);
+        max-height: calc(100vh - 20px);
         background: #0f172a;
         color: #f8fafc;
         border: 1px solid #334155;
@@ -107,7 +108,9 @@
         padding: 8px;
         font-size: 13px;
         line-height: 1.45;
+        min-height: 36px;
         max-height: 180px;
+        flex: 1 1 auto;
         overflow-y: auto;
         white-space: pre-wrap;
         word-break: break-word;
@@ -140,15 +143,27 @@
     if (existing) existing.remove();
   }
 
-  function clampPosition(rect, width, height) {
+  function positionWrap(wrap, rect) {
+    const margin = 10;
+    const gap = 8;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    let left = Math.max(10, Math.min(rect.left, vw - width - 10));
-    let top = rect.bottom + 8;
-    if (top + height > vh - 10) {
-      top = Math.max(10, rect.top - height - 8);
+    const box = wrap.getBoundingClientRect();
+    const width = box.width || 310;
+    const height = box.height || 175;
+
+    const left = Math.max(margin, Math.min(rect.left, vw - width - margin));
+    const maxTop = Math.max(margin, vh - height - margin);
+
+    let top = rect.bottom + gap;
+    if (top + height > vh - margin) {
+      const aboveTop = rect.top - height - gap;
+      top = aboveTop >= margin ? aboveTop : maxTop;
     }
-    return { left, top };
+    top = Math.max(margin, Math.min(top, maxTop));
+
+    wrap.style.left = `${left}px`;
+    wrap.style.top = `${top}px`;
   }
 
   function renderTrigger(rect) {
@@ -157,9 +172,6 @@
 
     const wrap = document.createElement('div');
     wrap.className = 'wrap';
-    const pos = clampPosition(rect, 96, 32);
-    wrap.style.left = `${pos.left}px`;
-    wrap.style.top = `${pos.top}px`;
 
     const btn = document.createElement('button');
     btn.className = 'trigger-btn';
@@ -173,6 +185,7 @@
 
     wrap.appendChild(btn);
     shadow.appendChild(wrap);
+    positionWrap(wrap, rect);
   }
 
   function renderTranslationCard(rect) {
@@ -181,9 +194,6 @@
 
     const wrap = document.createElement('div');
     wrap.className = 'wrap';
-    const pos = clampPosition(rect, 310, 175);
-    wrap.style.left = `${pos.left}px`;
-    wrap.style.top = `${pos.top}px`;
     wrap.addEventListener('mousedown', (e) => e.stopPropagation());
 
     const card = document.createElement('div');
@@ -239,6 +249,7 @@
     card.append(top, resultBox, bottom);
     wrap.appendChild(card);
     shadow.appendChild(wrap);
+    positionWrap(wrap, rect);
 
     chrome.runtime.sendMessage(
       {
@@ -247,16 +258,19 @@
         targetLang: currentConfig.targetLang,
       },
       (res) => {
+        if (!wrap.isConnected) return;
         if (!res || !res.ok) {
           resultBox.innerHTML = '';
           const err = document.createElement('div');
           err.className = 'error';
           err.textContent = res?.error || 'Gagal terhubung ke background translator.';
           resultBox.appendChild(err);
+          positionWrap(wrap, rect);
           return;
         }
         const translated = res.result.translation;
         resultBox.textContent = translated;
+        positionWrap(wrap, rect);
         copyBtn.disabled = false;
         copyBtn.onclick = async () => {
           await navigator.clipboard.writeText(translated);

@@ -96,7 +96,7 @@ function syncWindowSize() {
     targetHeight += 98;
   }
   if (!el.outputCard.classList.contains('hidden')) {
-    targetHeight += 155;
+    targetHeight += el.explanationBox.classList.contains('hidden') ? 155 : 210;
   }
   if (!el.errorBanner.classList.contains('hidden')) {
     targetHeight += 44;
@@ -692,6 +692,13 @@ async function init() {
 
     if (typeof text === 'string' && text.length > 0) {
       el.sourceInput.value = text;
+      if (autoTranslate) {
+        el.outputCard.classList.add('hidden');
+        el.explanationBox.classList.add('hidden');
+        state.lastTranslation = '';
+        state.lastResultMeta = null;
+        showError(warning || '');
+      }
     } else {
       clearTimeout(typeTranslateTimer);
       state.requestSeq++;
