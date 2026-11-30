@@ -134,7 +134,8 @@
           <span id="detectedBadge" class="badge"></span>
           <div class="output-hover-tools">
             <button id="btnCopy" class="secondary-btn" type="button">Copy</button>
-            <button id="btnCopyClose" class="primary-btn small" type="button">Copy &amp; Tutup</button>
+            <button id="btnCopyClose" class="secondary-btn" type="button">Copy &amp; Tutup</button>
+            <button id="btnPasteChat" class="primary-btn small" type="button" title="Tempel langsung ke chat">Tempel</button>
           </div>
         </div>
       </section>
@@ -226,8 +227,19 @@
             <span>Auto-isi input dari clipboard saat popup dibuka</span>
           </label>
           <div class="field-row">
-            <label for="inpShortcutRead">Shortcut Buka &amp; Translate (Mac: Option+Shift+T / Win: Alt+Shift+T)</label>
-            <input id="inpShortcutRead" type="text" placeholder="Alt+Shift+T" />
+            <label for="inpShortcutRead">Shortcut Buka &amp; Translate Global</label>
+            <div class="inline-field">
+              <input id="inpShortcutRead" class="shortcut-input" type="text" readonly placeholder="Klik &amp; tekan shortcut..." />
+              <button id="btnResetShortcutRead" class="secondary-btn" type="button">Reset</button>
+            </div>
+          </div>
+          <div class="field-row">
+            <label for="inpShortcutPaste">Shortcut Tempel Langsung ke Chat (dalam popup)</label>
+            <div class="inline-field">
+              <input id="inpShortcutPaste" class="shortcut-input" type="text" readonly placeholder="Klik &amp; tekan shortcut..." />
+              <button id="btnResetShortcutPaste" class="secondary-btn" type="button">Reset</button>
+            </div>
+            <span class="shortcut-hint">Klik kotak lalu tekan kombinasi tombol (mis. Cmd/Ctrl+Shift+Enter atau Alt+Enter).</span>
           </div>
           <div class="field-row">
             <label for="selectTheme">Tema</label>
@@ -241,6 +253,7 @@
     </section>
   </div>
 
+  <script src="../services/shortcuts.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

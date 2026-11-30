@@ -12,6 +12,8 @@ kCGHIDEventTap = 0
 kCGEventSourceStateHIDSystemState = 1
 kCGEventFlagMaskCommand = 0x100000
 KEY_C = 8
+KEY_V = 9
+NSApplicationActivateIgnoringOtherApps = 1 << 1
 
 cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
 cf.CFStringCreateWithCString.restype = ctypes.c_void_p
@@ -77,10 +79,10 @@ def read_ax_selected_text():
     return result
 
 
-def send_cmd_c():
+def send_cmd_key(keycode):
     source = cg.CGEventSourceCreate(kCGEventSourceStateHIDSystemState)
-    ev_down = cg.CGEventCreateKeyboardEvent(source, KEY_C, True)
-    ev_up = cg.CGEventCreateKeyboardEvent(source, KEY_C, False)
+    ev_down = cg.CGEventCreateKeyboardEvent(source, keycode, True)
+    ev_up = cg.CGEventCreateKeyboardEvent(source, keycode, False)
     try:
         cg.CGEventSetFlags(ev_down, kCGEventFlagMaskCommand)
         cg.CGEventSetFlags(ev_up, kCGEventFlagMaskCommand)
@@ -96,6 +98,43 @@ def send_cmd_c():
             cf.CFRelease(source)
 
 
+def get_frontmost_pid():
+    try:
+        objc = ctypes.cdll.LoadLibrary('/usr/lib/libobjc.A.dylib')
+        ctypes.cdll.LoadLibrary('/System/Library/Frameworks/AppKit.framework/AppKit')
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.sel_registerName.restype = ctypes.c_void_p
+        msg_ptr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
+        msg_int = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
+        ws_cls = objc.objc_getClass(b'NSWorkspace')
+        ws = msg_ptr(ws_cls, objc.sel_registerName(b'sharedWorkspace'))
+        front = msg_ptr(ws, objc.sel_registerName(b'frontmostApplication'))
+        if not front:
+            return 0
+        return int(msg_int(front, objc.sel_registerName(b'processIdentifier')) or 0)
+    except Exception:
+        return 0
+
+
+def activate_pid(pid):
+    if not pid or pid <= 0:
+        return False
+    try:
+        objc = ctypes.cdll.LoadLibrary('/usr/lib/libobjc.A.dylib')
+        ctypes.cdll.LoadLibrary('/System/Library/Frameworks/AppKit.framework/AppKit')
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.sel_registerName.restype = ctypes.c_void_p
+        msg_pid = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32)(('objc_msgSend', objc))
+        msg_act = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64)(('objc_msgSend', objc))
+        ra_cls = objc.objc_getClass(b'NSRunningApplication')
+        app_obj = msg_pid(ra_cls, objc.sel_registerName(b'runningApplicationWithProcessIdentifier:'), int(pid))
+        if not app_obj:
+            return False
+        return bool(msg_act(app_obj, objc.sel_registerName(b'activateWithOptions:'), NSApplicationActivateIgnoringOtherApps))
+    except Exception:
+        return False
+
+
 if __name__ == '__main__':
     mode = sys.argv[1] if len(sys.argv) > 1 else 'read'
     if mode == 'check':
@@ -103,4 +142,12 @@ if __name__ == '__main__':
     elif mode == 'ax':
         sys.stdout.write(read_ax_selected_text())
     elif mode == 'copy':
-        send_cmd_c()
+        send_cmd_key(KEY_C)
+    elif mode == 'frontmost':
+        sys.stdout.write(str(get_frontmost_pid()))
+    elif mode == 'paste':
+        target_pid = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 0
+        if target_pid > 0:
+            activate_pid(target_pid)
+            time.sleep(0.08)
+        send_cmd_key(KEY_V)

@@ -53,6 +53,7 @@ const el = {
   explanationBox: document.getElementById('explanationBox'),
   btnCopy: document.getElementById('btnCopy'),
   btnCopyClose: document.getElementById('btnCopyClose'),
+  btnPasteChat: document.getElementById('btnPasteChat'),
 
   historyList: document.getElementById('historyList'),
   btnClearHistory: document.getElementById('btnClearHistory'),
@@ -70,6 +71,9 @@ const el = {
   inpCustomLangShort: document.getElementById('inpCustomLangShort'),
   btnAddCustomLang: document.getElementById('btnAddCustomLang'),
   inpShortcutRead: document.getElementById('inpShortcutRead'),
+  btnResetShortcutRead: document.getElementById('btnResetShortcutRead'),
+  inpShortcutPaste: document.getElementById('inpShortcutPaste'),
+  btnResetShortcutPaste: document.getElementById('btnResetShortcutPaste'),
   chkLaunchAtLogin: document.getElementById('chkLaunchAtLogin'),
   chkAutoTranslateOnType: document.getElementById('chkAutoTranslateOnType'),
   chkAutoTranslateOnCopy: document.getElementById('chkAutoTranslateOnCopy'),
@@ -140,6 +144,29 @@ function updateSummaryPill() {
   el.langSummaryText.textContent = dstCode === 'id-en-auto' && el.sourceLangSelect.value === 'auto' ? 'Auto (ID⇄EN)' : `${src} → ${dst}`;
 }
 
+function formatShortcutLabel(accel) {
+  return window.TranslateShortcuts.formatShortcutForDisplay(accel, state.platform);
+}
+
+function normalizeShortcutValue(accel) {
+  return window.TranslateShortcuts.normalizeShortcut(accel, state.platform);
+}
+
+function shortcutFromEvent(e) {
+  return window.TranslateShortcuts.eventToShortcut(e, state.platform);
+}
+
+function matchesShortcut(e, accel) {
+  return window.TranslateShortcuts.matchesShortcutEvent(e, accel, state.platform);
+}
+
+function updatePasteShortcutHint() {
+  if (!el.btnPasteChat) return;
+  const accel = state.settings?.shortcutPasteToChat || 'CommandOrControl+Shift+Enter';
+  const label = formatShortcutLabel(accel);
+  el.btnPasteChat.title = `Tempel langsung ke chat (${label})`;
+}
+
 function renderEnginePills() {
   if (el.btnAutoCopyMode) {
     el.btnAutoCopyMode.classList.toggle('active', Boolean(state.settings?.autoTranslateOnCopy));
@@ -147,6 +174,7 @@ function renderEnginePills() {
 
   el.aiOptionsBar.classList.remove('hidden');
   el.explainToggleWrap.classList.remove('hidden');
+  updatePasteShortcutHint();
 }
 
 function renderLanguageControls() {
@@ -353,10 +381,14 @@ function renderHistory() {
 }
 
 async function saveAllSettings(msg = 'Tersimpan') {
+  const shortcutTranslate = (el.inpShortcutRead.dataset.accel || '').trim() || 'Alt+Shift+T';
+  const shortcutPasteToChat = (el.inpShortcutPaste.dataset.accel || '').trim() || 'CommandOrControl+Shift+Enter';
+
   const res = await window.translateApi.saveSettings({
     geminiApiKey: el.inpGeminiKey.value.trim(),
     geminiModel: el.inpGeminiModel.value.trim() || 'gemini-flash-lite-latest',
-    shortcutTranslate: el.inpShortcutRead.value.trim() || 'Alt+Shift+T',
+    shortcutTranslate,
+    shortcutPasteToChat,
     launchAtLogin: el.chkLaunchAtLogin.checked,
     autoTranslateOnType: el.chkAutoTranslateOnType.checked,
     autoTranslateOnCopy: el.chkAutoTranslateOnCopy.checked,
@@ -420,11 +452,18 @@ function renderSettingsLanguageLists() {
     });
 }
 
+function setShortcutFieldValue(inputEl, accel) {
+  const normalized = normalizeShortcutValue(accel) || accel;
+  inputEl.dataset.accel = normalized;
+  inputEl.value = formatShortcutLabel(normalized);
+}
+
 function populateSettingsForm() {
   const s = state.settings;
   el.inpGeminiKey.value = s.geminiApiKey || '';
   el.inpGeminiModel.value = s.geminiModel || 'gemini-flash-lite-latest';
-  el.inpShortcutRead.value = s.shortcutTranslate || 'Alt+Shift+T';
+  setShortcutFieldValue(el.inpShortcutRead, s.shortcutTranslate || 'Alt+Shift+T');
+  setShortcutFieldValue(el.inpShortcutPaste, s.shortcutPasteToChat || 'CommandOrControl+Shift+Enter');
   el.chkLaunchAtLogin.checked = s.launchAtLogin !== false;
   el.chkAutoTranslateOnType.checked = s.autoTranslateOnType !== false;
   el.chkAutoTranslateOnCopy.checked = Boolean(s.autoTranslateOnCopy);
@@ -576,7 +615,11 @@ function attachEvents() {
   });
 
   el.sourceInput.addEventListener('keydown', (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+    const pasteAccel = state.settings?.shortcutPasteToChat || 'CommandOrControl+Shift+Enter';
+    if (matchesShortcut(e, pasteAccel)) {
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === 'Enter') {
       e.preventDefault();
       clearTimeout(typeTranslateTimer);
       runTranslation({ saveHistory: true });
@@ -587,6 +630,21 @@ function attachEvents() {
     if (state.lastResultMeta && !state.lastResultMeta.saved) {
       state.lastResultMeta.saved = true;
       state.history = await window.translateApi.recordHistory(state.lastResultMeta);
+    }
+  };
+
+  const pasteResultToChat = async () => {
+    if (!state.lastTranslation) {
+      const text = el.sourceInput.value.trim();
+      if (!text) return;
+      clearTimeout(typeTranslateTimer);
+      await runTranslation({ saveHistory: true });
+    }
+    if (!state.lastTranslation) return;
+    await persistLiveHistoryIfNeeded();
+    const res = await window.translateApi.pasteText(state.lastTranslation);
+    if (res && res.warning) {
+      showError(res.warning, false);
     }
   };
 
@@ -605,6 +663,10 @@ function attachEvents() {
     if (!state.lastTranslation) return;
     await persistLiveHistoryIfNeeded();
     await window.translateApi.copyText(state.lastTranslation, true);
+  });
+
+  el.btnPasteChat.addEventListener('click', () => {
+    pasteResultToChat();
   });
 
   el.btnClearHistory.addEventListener('click', async () => {
@@ -641,6 +703,46 @@ function attachEvents() {
     el.inpCustomLangShort.value = '';
   });
 
+  function bindShortcutRecorder(inputEl, resetBtn, defaultAccel) {
+    const startRecording = () => {
+      inputEl.classList.add('recording');
+      inputEl.value = 'Tekan kombinasi tombol...';
+    };
+
+    const stopRecording = () => {
+      inputEl.classList.remove('recording');
+      setShortcutFieldValue(inputEl, inputEl.dataset.accel || defaultAccel);
+    };
+
+    inputEl.addEventListener('focus', startRecording);
+    inputEl.addEventListener('blur', stopRecording);
+    inputEl.addEventListener('keydown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (e.key === 'Escape') {
+        inputEl.blur();
+        return;
+      }
+
+      const accel = shortcutFromEvent(e);
+      if (!accel) return;
+
+      setShortcutFieldValue(inputEl, accel);
+      inputEl.classList.remove('recording');
+      inputEl.blur();
+      saveAllSettings();
+    });
+
+    resetBtn.addEventListener('click', () => {
+      setShortcutFieldValue(inputEl, defaultAccel);
+      saveAllSettings();
+    });
+  }
+
+  bindShortcutRecorder(el.inpShortcutRead, el.btnResetShortcutRead, 'Alt+Shift+T');
+  bindShortcutRecorder(el.inpShortcutPaste, el.btnResetShortcutPaste, 'CommandOrControl+Shift+Enter');
+
   [
     el.chkLaunchAtLogin,
     el.chkAutoTranslateOnType,
@@ -649,7 +751,6 @@ function attachEvents() {
     el.chkAutoCopySelection,
     el.chkAutoReadClipboard,
     el.selectTheme,
-    el.inpShortcutRead,
   ].forEach((ctrl) => {
     ctrl.addEventListener('change', () => saveAllSettings());
   });
@@ -666,8 +767,21 @@ function attachEvents() {
   });
 
   document.addEventListener('keydown', (e) => {
+    if (document.activeElement && document.activeElement.classList.contains('recording')) {
+      return;
+    }
+
     if (e.key === 'Escape') {
       window.translateApi.hideWindow();
+      return;
+    }
+
+    if (state.currentView === 'translator') {
+      const pasteAccel = state.settings?.shortcutPasteToChat || 'CommandOrControl+Shift+Enter';
+      if (matchesShortcut(e, pasteAccel)) {
+        e.preventDefault();
+        pasteResultToChat();
+      }
     }
   });
 }

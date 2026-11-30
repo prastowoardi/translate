@@ -25,6 +25,18 @@
       font-size: 12px;
     }
     .check { display: flex; align-items: center; gap: 7px; margin-bottom: 10px; cursor: pointer; }
+    .inline { display: flex; gap: 6px; }
+    .inline input { flex: 1; cursor: pointer; font-weight: 600; }
+    .inline input.recording { border-color: #6366f1; color: #a5b4fc; }
+    .reset-btn {
+      width: auto;
+      background: #1e293b;
+      border: 1px solid #334155;
+      color: #cbd5e1;
+      padding: 5px 9px;
+      font-size: 11px;
+    }
+    .hint { font-size: 10.5px; color: #94a3b8; line-height: 1.35; }
     button {
       width: 100%;
       background: #6366f1;
@@ -62,9 +74,27 @@
     <span>Langsung translate saat teks diblok (tanpa klik tombol kecil dulu)</span>
   </label>
 
+  <div class="row">
+    <label for="shortcutTranslateInPage">Shortcut Translate di Kolom Chat</label>
+    <div class="inline">
+      <input id="shortcutTranslateInPage" type="text" readonly placeholder="Klik &amp; tekan shortcut..." />
+      <button id="resetTranslateShortcut" class="reset-btn" type="button">Reset</button>
+    </div>
+  </div>
+
+  <div class="row">
+    <label for="shortcutPasteToChat">Shortcut Tempel ke Chat (saat hasil terbuka)</label>
+    <div class="inline">
+      <input id="shortcutPasteToChat" type="text" readonly placeholder="Klik &amp; tekan shortcut..." />
+      <button id="resetPasteShortcut" class="reset-btn" type="button">Reset</button>
+    </div>
+    <span class="hint">Klik kotak lalu tekan kombinasi tombol (mis. Cmd/Ctrl+Shift+Enter).</span>
+  </div>
+
   <button id="saveBtn" type="button">Simpan</button>
   <div id="msg" class="msg"></div>
 
+  <script src="shortcuts.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

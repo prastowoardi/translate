@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('translateApi', {
   clearHistory: () => ipcRenderer.invoke('app:clear-history'),
   recordHistory: (item) => ipcRenderer.invoke('app:record-history', item),
   copyText: (text, hideAfter = false) => ipcRenderer.invoke('app:copy-text', { text, hideAfter }),
+  pasteText: (text) => ipcRenderer.invoke('app:paste-text', { text }),
   readClipboard: () => ipcRenderer.invoke('app:read-clipboard'),
   setPinned: (pinned) => ipcRenderer.invoke('app:set-pinned', pinned),
   hideWindow: () => ipcRenderer.invoke('app:hide-window'),

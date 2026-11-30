@@ -14,6 +14,7 @@ const {
 const path = require('path');
 const { execFile } = require('child_process');
 const { createStore } = require('./services/store');
+const { normalizeShortcut } = require('./services/shortcuts');
 const { EXTRA_LANGUAGE_CATALOG } = require('./services/languages');
 const { translateText } = require('./services/translator');
 
@@ -35,6 +36,7 @@ let focusGuardTimer = null;
 let clipboardWatcher = null;
 let lastObservedClipboard = '';
 let ignoreNextClipboardChange = false;
+let lastExternalPid = 0;
 
 // Prevent multiple instances
 const gotTheLock = app.requestSingleInstanceLock();
@@ -165,7 +167,16 @@ function createMainWindow() {
 
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 
+  mainWindow.webContents.on('preload-error', (_event, preloadPath, err) => {
+    console.error('Preload error:', preloadPath, err);
+  });
+
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    console.error('Renderer gone:', details);
+  });
+
   function hideOnOutsideFocusLoss() {
+    if (Date.now() - lastPopupOpenAt < 500) return;
     if (!isPinned && mainWindow && mainWindow.isVisible() && !mainWindow.isFocused()) {
       lastBlurHideAt = Date.now();
       mainWindow.hide();
@@ -186,7 +197,7 @@ function createMainWindow() {
         stopFocusGuard();
         return;
       }
-      if (Date.now() - lastPopupOpenAt < 250) return;
+      if (Date.now() - lastPopupOpenAt < 500) return;
       hideOnOutsideFocusLoss();
     }, 120);
   }
@@ -195,7 +206,8 @@ function createMainWindow() {
   mainWindow.on('hide', stopFocusGuard);
 
   mainWindow.on('blur', () => {
-    setTimeout(hideOnOutsideFocusLoss, 30);
+    if (Date.now() - lastPopupOpenAt < 500) return;
+    setTimeout(hideOnOutsideFocusLoss, 50);
   });
 
   mainWindow.on('close', (event) => {
@@ -208,15 +220,43 @@ function createMainWindow() {
 
 const MAC_SELECTION_SCRIPT = path.join(__dirname, '..', 'scripts', 'mac_selection.py');
 
-function runMacHelper(arg) {
+function runMacHelper(...args) {
   return new Promise((resolve) => {
-    execFile('python3', [MAC_SELECTION_SCRIPT, arg], { timeout: 1200 }, (err, stdout) => {
+    execFile('python3', [MAC_SELECTION_SCRIPT, ...args], { timeout: 1500 }, (err, stdout) => {
       if (err) {
         resolve('');
         return;
       }
       resolve(stdout || '');
     });
+  });
+}
+
+function tryPasteToActiveApp() {
+  return new Promise((resolve) => {
+    if (isMac) {
+      setTimeout(() => {
+        const pidArg = lastExternalPid > 0 ? String(lastExternalPid) : '0';
+        runMacHelper('paste', pidArg).then(() => resolve(true));
+      }, 60);
+    } else if (isWin) {
+      setTimeout(() => {
+        execFile(
+          'powershell',
+          [
+            '-NoProfile',
+            '-WindowStyle',
+            'Hidden',
+            '-Command',
+            "(New-Object -ComObject WScript.Shell).SendKeys('^v')",
+          ],
+          { timeout: 3000, windowsHide: true },
+          (err) => resolve(!err)
+        );
+      }, 160);
+    } else {
+      resolve(false);
+    }
   });
 }
 
@@ -328,15 +368,30 @@ async function captureSelectedText() {
 async function openPopup({ mode = 'read', captureSelection = false, autoTranslate = false, fromTray = false } = {}) {
   if (!mainWindow) return;
 
+  if (isMac && (!mainWindow.isVisible() || !mainWindow.isFocused())) {
+    try {
+      const frontPid = parseInt((await runMacHelper('frontmost')).trim(), 10);
+      if (frontPid > 0 && frontPid !== process.pid) {
+        lastExternalPid = frontPid;
+      }
+    } catch {
+      // Ignore frontmost detection failure
+    }
+  }
+
   const settings = store.getSettings();
   let initialText = '';
   let warning = '';
 
   if (mode === 'read') {
-    if (captureSelection && settings.autoCopySelection) {
-      const captured = await captureSelectedText();
-      initialText = captured.text;
-      warning = captured.warning;
+    try {
+      if (captureSelection && settings.autoCopySelection) {
+        const captured = await captureSelectedText();
+        initialText = captured.text;
+        warning = captured.warning;
+      }
+    } catch {
+      // Fall back to clipboard or empty input
     }
     if (!initialText && settings.autoReadClipboard) {
       initialText = clipboard.readText() || '';
@@ -345,13 +400,20 @@ async function openPopup({ mode = 'read', captureSelection = false, autoTranslat
 
   lastPopupOpenAt = Date.now();
   positionWindowNearTrayOrCursor(mainWindow, fromTray);
-  mainWindow.show();
   if (isMac) {
     app.focus({ steal: true });
-  } else if (isWin) {
+  }
+  mainWindow.show();
+  if (isWin) {
     mainWindow.moveTop();
   }
   mainWindow.focus();
+  setTimeout(() => {
+    if (mainWindow && mainWindow.isVisible() && !mainWindow.isFocused() && Date.now() - lastPopupOpenAt < 400) {
+      if (isMac) app.focus({ steal: true });
+      mainWindow.focus();
+    }
+  }, 120);
 
   mainWindow.webContents.send('popup:opened', {
     mode,
@@ -417,10 +479,11 @@ function registerShortcuts(settings) {
   const errors = [];
 
   if (settings.shortcutTranslate) {
-    const ok = globalShortcut.register(settings.shortcutTranslate, () => {
+    const accel = normalizeShortcut(settings.shortcutTranslate, process.platform) || settings.shortcutTranslate;
+    const ok = globalShortcut.register(accel, () => {
       openPopup({ mode: 'read', captureSelection: true, autoTranslate: true });
     });
-    if (!ok) errors.push(`Gagal mendaftarkan shortcut (${settings.shortcutTranslate}).`);
+    if (!ok) errors.push(`Gagal mendaftarkan shortcut (${accel}).`);
   }
 
   return errors;
@@ -472,7 +535,16 @@ function setupIpc() {
 
   ipcMain.handle('app:save-settings', (_event, partial) => {
     const prev = store.getSettings();
-    const updated = store.saveSettings(partial);
+    const sanitized = { ...partial };
+    if (typeof sanitized.shortcutTranslate === 'string' && sanitized.shortcutTranslate.trim()) {
+      sanitized.shortcutTranslate =
+        normalizeShortcut(sanitized.shortcutTranslate, process.platform) || sanitized.shortcutTranslate.trim();
+    }
+    if (typeof sanitized.shortcutPasteToChat === 'string' && sanitized.shortcutPasteToChat.trim()) {
+      sanitized.shortcutPasteToChat =
+        normalizeShortcut(sanitized.shortcutPasteToChat, process.platform) || sanitized.shortcutPasteToChat.trim();
+    }
+    const updated = store.saveSettings(sanitized);
 
     let shortcutWarnings = [];
     if (
@@ -507,6 +579,39 @@ function setupIpc() {
       mainWindow.hide();
     }
     return true;
+  });
+
+  ipcMain.handle('app:paste-text', async (_event, { text }) => {
+    const value = text || '';
+    if (!value) return { ok: false, pasted: false, warning: '' };
+
+    ignoreNextClipboardChange = true;
+    lastObservedClipboard = value;
+    clipboard.writeText(value);
+
+    if (isMac && !systemPreferences.isTrustedAccessibilityClient(false)) {
+      systemPreferences.isTrustedAccessibilityClient(true);
+      if (!isPinned && mainWindow) {
+        mainWindow.hide();
+      }
+      return {
+        ok: true,
+        pasted: false,
+        warning:
+          'Teks sudah disalin! Aktifkan izin Accessibility di System Settings → Privacy & Security → Accessibility untuk tempel otomatis.',
+      };
+    }
+
+    if (mainWindow) {
+      if (!isPinned) {
+        mainWindow.hide();
+      } else {
+        mainWindow.blur();
+      }
+    }
+
+    const pasted = await tryPasteToActiveApp();
+    return { ok: true, pasted, warning: '' };
   });
 
   ipcMain.handle('app:read-clipboard', () => {
@@ -592,7 +697,10 @@ app.whenReady().then(() => {
   }
 
   const settings = store.getSettings();
-  registerShortcuts(settings);
+  const shortcutErrors = registerShortcuts(settings);
+  if (shortcutErrors.length > 0) {
+    console.error('Shortcut registration warnings:', shortcutErrors);
+  }
   syncClipboardWatcher();
   applyLoginItemSetting(settings.launchAtLogin);
   if (isMac) {
