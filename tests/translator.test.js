@@ -118,7 +118,7 @@ test('store defaults include customizable shortcutPasteToChat and persist update
   try {
     const store = createStore(tmpDir);
     const initial = store.getSettings();
-    assert.equal(initial.shortcutTranslate, 'Alt+Shift+T');
+    assert.equal(initial.shortcutTranslate, 'Alt+Shift+E');
     assert.equal(initial.shortcutPasteToChat, 'CommandOrControl+Shift+Enter');
 
     const updated = store.saveSettings({ shortcutPasteToChat: 'Alt+Enter' });
@@ -134,7 +134,8 @@ test('shortcuts normalize, format, record from events, and match including Optio
   assert.equal(normalizeShortcut('CommandOrControl+Shift+Enter', 'darwin'), 'CommandOrControl+Shift+Enter');
   assert.equal(formatShortcutForDisplay('CommandOrControl+Shift+Enter', 'darwin'), 'Cmd+Shift+Enter');
   assert.equal(formatShortcutForDisplay('CommandOrControl+Shift+Enter', 'win32'), 'Ctrl+Shift+Enter');
-  assert.equal(formatShortcutForDisplay('Alt+Shift+T', 'darwin'), 'Option+Shift+T');
+  assert.equal(formatShortcutForDisplay('Alt+Shift+E', 'darwin'), 'Option+Shift+E');
+  assert.equal(formatShortcutForDisplay('Alt+Shift+E', 'win32'), 'Alt+Shift+E');
 
   // macOS Cmd+Shift+Enter
   const macCmdShiftEnter = { key: 'Enter', code: 'Enter', metaKey: true, ctrlKey: false, altKey: false, shiftKey: true };

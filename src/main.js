@@ -276,14 +276,14 @@ function tryPasteToActiveApp() {
   });
 }
 
-function triggerCopyShortcut() {
+function triggerCopyShortcut(forceKey = false) {
   if (isMac) {
-    return runMacHelper('copy').then(() => undefined);
+    return runMacHelper(forceKey ? 'copy-key' : 'copy').then((method) => (method || 'key').trim());
   }
   if (isWin) {
-    return runWinSendKeys('^c').then(() => undefined);
+    return runWinSendKeys('^c').then(() => 'win-sendkeys');
   }
-  return Promise.resolve();
+  return Promise.resolve('none');
 }
 
 function waitForClipboardChange(baseline, timeoutMs = 450, intervalMs = 25) {
@@ -337,6 +337,17 @@ function syncClipboardWatcher() {
   }, 400);
 }
 
+async function copySelectionWithFallback(baseline, hasNonText) {
+  let copyMethod = await triggerCopyShortcut();
+  let after = await waitForClipboardChange(baseline);
+  if (!after && isMac && copyMethod === 'menu') {
+    copyMethod = `menu->${await triggerCopyShortcut(true)}`;
+    after = await waitForClipboardChange(baseline);
+  }
+  console.log(`[capture] axLen=0 hasNonText=${hasNonText} copyMethod=${copyMethod} afterLen=${after ? after.length : 0}`);
+  return after;
+}
+
 async function captureSelectedText() {
   if (isMac) {
     const trusted = systemPreferences.isTrustedAccessibilityClient(false);
@@ -351,6 +362,7 @@ async function captureSelectedText() {
 
     const axText = (await runMacHelper('ax')).trim();
     if (axText) {
+      console.log(`[capture] axLen=${axText.length}`);
       return { text: axText, warning: '' };
     }
   }
@@ -360,8 +372,7 @@ async function captureSelectedText() {
   const prevText = clipboard.readText();
 
   if (hasNonText) {
-    await triggerCopyShortcut();
-    const after = await waitForClipboardChange(prevText);
+    const after = await copySelectionWithFallback(prevText, true);
     return { text: after, warning: '' };
   }
 
@@ -370,8 +381,7 @@ async function captureSelectedText() {
   lastObservedClipboard = sentinel;
   clipboard.writeText(sentinel);
 
-  await triggerCopyShortcut();
-  const after = await waitForClipboardChange(sentinel);
+  const after = await copySelectionWithFallback(sentinel, false);
 
   if (after) {
     lastObservedClipboard = after;
@@ -506,8 +516,10 @@ function registerShortcuts(settings) {
   if (settings.shortcutTranslate) {
     const accel = normalizeShortcut(settings.shortcutTranslate, process.platform) || settings.shortcutTranslate;
     const ok = globalShortcut.register(accel, () => {
+      console.log(`[shortcut] triggered accel=${accel} isOpeningPopup=${isOpeningPopup}`);
       openPopup({ mode: 'read', captureSelection: true, autoTranslate: true });
     });
+    console.log(`[shortcut] registered accel=${accel} ok=${ok}`);
     if (!ok) errors.push(`Gagal mendaftarkan shortcut (${accel}).`);
   }
 

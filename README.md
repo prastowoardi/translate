@@ -7,7 +7,7 @@ Aplikasi floating translator lintas platform (**macOS & Windows**) untuk kebutuh
 - **Simpel & Auto-Detect Dua Arah (`ID⇄EN`):**
   - Ketik atau paste teks langsung auto-translate saat mengetik.
   - Bahasa Indonesia otomatis diterjemahkan ke Inggris, dan Bahasa Inggris (atau bahasa lain) otomatis ke Indonesia; untuk bahasa lain seperti Mandarin (`简中` / `繁中`) tinggal pilih manual lewat pill bahasa di atas.
-  - Shortcut global `Option/Alt + Shift + T` untuk membuka popup & menerjemahkan teks yang diblok.
+  - Shortcut global `Option/Alt + Shift + E` untuk membuka popup & menerjemahkan teks yang diblok.
 - **Mesin Gemini AI (Free Tier):**
   Pakai API key gratis dari [Google AI Studio](https://aistudio.google.com/apikey) (tanpa kartu kredit), mendukung auto-detect `ID⇄EN` dua arah serta pilihan gaya bahasa (*Natural / Santai / Sopan / Singkat*) dan *Nuansa*.
 - **Bahasa Bawaan + Bisa Ditambah:** Indonesia, Inggris, Mandarin Sederhana (`zh-CN`), Mandarin Tradisional (`zh-TW`), serta daftar bahasa tambahan & input bahasa custom di Settings.

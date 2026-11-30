@@ -381,7 +381,7 @@ function renderHistory() {
 }
 
 async function saveAllSettings(msg = 'Tersimpan') {
-  const shortcutTranslate = (el.inpShortcutRead.dataset.accel || '').trim() || 'Alt+Shift+T';
+  const shortcutTranslate = (el.inpShortcutRead.dataset.accel || '').trim() || 'Alt+Shift+E';
   const shortcutPasteToChat = (el.inpShortcutPaste.dataset.accel || '').trim() || 'CommandOrControl+Shift+Enter';
 
   const res = await window.translateApi.saveSettings({
@@ -462,7 +462,7 @@ function populateSettingsForm() {
   const s = state.settings;
   el.inpGeminiKey.value = s.geminiApiKey || '';
   el.inpGeminiModel.value = s.geminiModel || 'gemini-flash-lite-latest';
-  setShortcutFieldValue(el.inpShortcutRead, s.shortcutTranslate || 'Alt+Shift+T');
+  setShortcutFieldValue(el.inpShortcutRead, s.shortcutTranslate || 'Alt+Shift+E');
   setShortcutFieldValue(el.inpShortcutPaste, s.shortcutPasteToChat || 'CommandOrControl+Shift+Enter');
   el.chkLaunchAtLogin.checked = s.launchAtLogin !== false;
   el.chkAutoTranslateOnType.checked = s.autoTranslateOnType !== false;
@@ -740,7 +740,7 @@ function attachEvents() {
     });
   }
 
-  bindShortcutRecorder(el.inpShortcutRead, el.btnResetShortcutRead, 'Alt+Shift+T');
+  bindShortcutRecorder(el.inpShortcutRead, el.btnResetShortcutRead, 'Alt+Shift+E');
   bindShortcutRecorder(el.inpShortcutPaste, el.btnResetShortcutPaste, 'CommandOrControl+Shift+Enter');
 
   [

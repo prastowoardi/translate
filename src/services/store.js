@@ -6,7 +6,7 @@ const DEFAULT_SETTINGS = {
   engine: 'gemini',
   geminiApiKey: '',
   geminiModel: 'gemini-flash-lite-latest',
-  shortcutTranslate: 'Alt+Shift+T',
+  shortcutTranslate: 'Alt+Shift+E',
   shortcutPasteToChat: 'CommandOrControl+Shift+Enter',
   shortcutReply: 'Alt+Shift+R',
   autoCopySelection: true,
