@@ -5,7 +5,13 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { getDefaultLanguages, getLanguageName } = require('../src/services/languages');
-const { buildPrompt, parseAiJsonResponse, translateText } = require('../src/services/translator');
+const {
+  buildPrompt,
+  parseAiJsonResponse,
+  translateText,
+  startsWithLowercaseLetter,
+  applyInputCasing,
+} = require('../src/services/translator');
 const { createStore } = require('../src/services/store');
 const {
   normalizeShortcut,
@@ -156,4 +162,56 @@ test('shortcuts normalize, format, record from events, and match including Optio
   // Plain key without modifier is rejected (except F1-F12)
   assert.equal(eventToShortcut({ key: 'a', code: 'KeyA', metaKey: false, ctrlKey: false, altKey: false, shiftKey: false }, 'darwin'), '');
   assert.equal(eventToShortcut({ key: 'F4', code: 'F4', metaKey: false, ctrlKey: false, altKey: false, shiftKey: false }, 'darwin'), 'F4');
+});
+
+test('applyInputCasing lowercases initial letter only when input starts lowercase and preserves acronyms/brands', () => {
+  assert.equal(startsWithLowercaseLetter('halo apa kabar?'), true);
+  assert.equal(startsWithLowercaseLetter('"halo"'), true);
+  assert.equal(startsWithLowercaseLetter('Halo apa kabar?'), false);
+  assert.equal(startsWithLowercaseLetter('@user halo'), false);
+
+  assert.equal(applyInputCasing('Hello, how are you?', 'halo, apa kabar?', true), 'hello, how are you?');
+  assert.equal(applyInputCasing("I'm on my way", 'aku lagi di jalan', true), "i'm on my way");
+  assert.equal(applyInputCasing('"Yes, sure"', '"ya, tentu"', true), '"yes, sure"');
+  assert.equal(applyInputCasing('Hello. How are you? I am fine! Thanks.', 'halo. apa kabar? aku baik! makasih.', true), 'hello. how are you? i am fine! thanks.');
+  assert.equal(applyInputCasing('Wait... Let me check! OK. Ready?', 'tunggu... aku cek dulu! ok. siap?', true), 'wait... let me check! OK. ready?');
+  assert.equal(applyInputCasing('Check google.com! And WhatsApp me.', 'cek google.com! dan wa aku.', true), 'check google.com! and WhatsApp me.');
+  assert.equal(applyInputCasing('Hello, how are you?', 'Halo, apa kabar?', true), 'Hello, how are you?');
+  assert.equal(applyInputCasing('Hello. How are you?', 'Halo. Apa kabar?', true), 'Hello. How are you?');
+  assert.equal(applyInputCasing('OK, sounds good', 'ok mantap', true), 'OK, sounds good');
+  assert.equal(applyInputCasing('API is ready', 'api sudah siap', true), 'API is ready');
+  assert.equal(applyInputCasing('U.S. market', 'pasar us', true), 'U.S. market');
+  assert.equal(applyInputCasing('WhatsApp me later', 'wa aku nanti', true), 'WhatsApp me later');
+  assert.equal(applyInputCasing('Hello, how are you?', 'halo, apa kabar?', false), 'Hello, how are you?');
+});
+
+test('buildPrompt respects matchInputCasing option and store persists it', () => {
+  const withCasing = buildPrompt({
+    text: 'mau makan',
+    sourceLang: 'id',
+    targetLang: 'en',
+    matchInputCasing: true,
+    languages: getDefaultLanguages(),
+  });
+  assert.match(withCasing, /Match the input casing style/);
+
+  const withoutCasing = buildPrompt({
+    text: 'mau makan',
+    sourceLang: 'id',
+    targetLang: 'en',
+    matchInputCasing: false,
+    languages: getDefaultLanguages(),
+  });
+  assert.doesNotMatch(withoutCasing, /Match the input casing style/);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'translate-casing-test-'));
+  try {
+    const store = createStore(tmpDir);
+    assert.equal(store.getSettings().matchInputCasing, true);
+    const updated = store.saveSettings({ matchInputCasing: false });
+    assert.equal(updated.matchInputCasing, false);
+    assert.equal(store.getSettings().matchInputCasing, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

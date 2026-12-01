@@ -546,6 +546,7 @@ function setupIpc() {
         mode: payload.mode,
         tone: payload.tone,
         explain: Boolean(payload.explain),
+        matchInputCasing: settings.matchInputCasing !== false,
         languages: settings.languages,
         geminiApiKey: settings.geminiApiKey,
         geminiModel: settings.geminiModel,

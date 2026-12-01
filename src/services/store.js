@@ -13,6 +13,7 @@ const DEFAULT_SETTINGS = {
   autoReadClipboard: false,
   autoTranslateOnType: true,
   autoTranslateOnCopy: false,
+  matchInputCasing: true,
   openOnTrayHover: true,
   launchAtLogin: true,
   defaultReadTarget: 'id-en-auto',

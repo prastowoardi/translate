@@ -80,6 +80,7 @@ const el = {
   chkOpenOnTrayHover: document.getElementById('chkOpenOnTrayHover'),
   chkAutoCopySelection: document.getElementById('chkAutoCopySelection'),
   chkAutoReadClipboard: document.getElementById('chkAutoReadClipboard'),
+  chkMatchInputCasing: document.getElementById('chkMatchInputCasing'),
   selectTheme: document.getElementById('selectTheme'),
   settingsSavedMsg: document.getElementById('settingsSavedMsg'),
 };
@@ -395,6 +396,7 @@ async function saveAllSettings(msg = 'Tersimpan') {
     openOnTrayHover: el.chkOpenOnTrayHover.checked,
     autoCopySelection: el.chkAutoCopySelection.checked,
     autoReadClipboard: el.chkAutoReadClipboard.checked,
+    matchInputCasing: el.chkMatchInputCasing.checked,
     theme: el.selectTheme.value,
     languages: state.settings.languages,
   });
@@ -470,6 +472,7 @@ function populateSettingsForm() {
   el.chkOpenOnTrayHover.checked = s.openOnTrayHover !== false;
   el.chkAutoCopySelection.checked = Boolean(s.autoCopySelection);
   el.chkAutoReadClipboard.checked = Boolean(s.autoReadClipboard);
+  el.chkMatchInputCasing.checked = s.matchInputCasing !== false;
   el.selectTheme.value = s.theme || 'dark';
   el.settingsSavedMsg.textContent = '';
   renderSettingsLanguageLists();
@@ -750,6 +753,7 @@ function attachEvents() {
     el.chkOpenOnTrayHover,
     el.chkAutoCopySelection,
     el.chkAutoReadClipboard,
+    el.chkMatchInputCasing,
     el.selectTheme,
   ].forEach((ctrl) => {
     ctrl.addEventListener('change', () => saveAllSettings());
