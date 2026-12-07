@@ -745,3 +745,14 @@ body {
   color: var(--text-muted);
   line-height: 1.35;
 }
+
+.app-actions-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.app-actions-row .secondary-btn {
+  flex-shrink: 0;
+}

@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('translateApi', {
   hideWindow: () => ipcRenderer.invoke('app:hide-window'),
   resizeWindow: (width, height) => ipcRenderer.invoke('app:resize-window', { width, height }),
   openExternal: (url) => ipcRenderer.invoke('app:open-external', url),
+  restartApp: () => ipcRenderer.invoke('app:restart'),
 
   onPopupOpened: (callback) => {
     const listener = (_event, data) => callback(data);

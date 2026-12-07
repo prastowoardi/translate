@@ -82,6 +82,7 @@ const el = {
   chkAutoReadClipboard: document.getElementById('chkAutoReadClipboard'),
   chkMatchInputCasing: document.getElementById('chkMatchInputCasing'),
   selectTheme: document.getElementById('selectTheme'),
+  btnRestartApp: document.getElementById('btnRestartApp'),
   settingsSavedMsg: document.getElementById('settingsSavedMsg'),
 };
 
@@ -679,6 +680,16 @@ function attachEvents() {
 
   el.btnGetGeminiKey.addEventListener('click', () => {
     window.translateApi.openExternal('https://aistudio.google.com/apikey');
+  });
+
+  el.btnRestartApp.addEventListener('click', async () => {
+    el.btnRestartApp.disabled = true;
+    el.btnRestartApp.textContent = 'Merestart...';
+    const ok = await window.translateApi.restartApp();
+    if (!ok) {
+      el.btnRestartApp.disabled = false;
+      el.btnRestartApp.textContent = 'Restart App';
+    }
   });
 
   el.btnAddCatalogLang.addEventListener('click', () => {

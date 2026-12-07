@@ -22,6 +22,8 @@ const { translateText } = require('./services/translator');
 const isMac = process.platform === 'darwin';
 const isWin = process.platform === 'win32';
 
+const RELAUNCH_OPEN_FLAG = '--relaunch-open';
+
 const DEFAULT_SETTINGS_FALLBACK = {
   openOnTrayHover: true,
 };
@@ -39,6 +41,7 @@ let lastObservedClipboard = '';
 let ignoreNextClipboardChange = false;
 let lastExternalPid = 0;
 let isOpeningPopup = false;
+let isRestarting = false;
 
 // Prevent multiple instances
 const gotTheLock = app.requestSingleInstanceLock();
@@ -479,6 +482,10 @@ function buildTrayMenu() {
     },
     { type: 'separator' },
     {
+      label: 'Restart Translate',
+      click: () => restartApp({ reopenPopup: false }),
+    },
+    {
       label: 'Keluar Translate',
       click: () => {
         app.isQuitting = true;
@@ -491,6 +498,20 @@ function buildTrayMenu() {
     tray.setToolTip('Translate (Gemini AI)');
   }
   return menu;
+}
+
+function restartApp({ reopenPopup = false } = {}) {
+  if (isRestarting) return false;
+  isRestarting = true;
+
+  const baseArgs = process.argv.slice(1).filter((arg) => arg !== RELAUNCH_OPEN_FLAG);
+  const args = reopenPopup ? [...baseArgs, RELAUNCH_OPEN_FLAG] : baseArgs;
+
+  app.isQuitting = true;
+  app.releaseSingleInstanceLock();
+  app.relaunch({ args });
+  app.quit();
+  return true;
 }
 
 function applyLoginItemSetting(enabled) {
@@ -684,6 +705,10 @@ function setupIpc() {
     }
     return false;
   });
+
+  ipcMain.handle('app:restart', () => {
+    return restartApp({ reopenPopup: true });
+  });
 }
 
 app.whenReady().then(() => {
@@ -744,6 +769,15 @@ app.whenReady().then(() => {
   if (isMac) {
     console.log('macOS Accessibility trusted:', systemPreferences.isTrustedAccessibilityClient(false));
   }
+
+  if (process.argv.includes(RELAUNCH_OPEN_FLAG) && mainWindow) {
+    const showAfterRestart = () => openPopup({ mode: 'read', autoTranslate: false, fromTray: true });
+    if (mainWindow.webContents.isLoading()) {
+      mainWindow.webContents.once('did-finish-load', showAfterRestart);
+    } else {
+      showAfterRestart();
+    }
+  }
 });
 
 for (const sig of ['SIGINT', 'SIGTERM']) {
@@ -757,6 +791,9 @@ app.on('will-quit', () => {
   if (focusGuardTimer) clearInterval(focusGuardTimer);
   if (clipboardWatcher) clearInterval(clipboardWatcher);
   globalShortcut.unregisterAll();
+  if (tray && !tray.isDestroyed()) {
+    tray.destroy();
+  }
 });
 
 app.on('window-all-closed', (e) => {
