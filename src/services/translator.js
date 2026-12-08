@@ -23,10 +23,108 @@ const TONE_INSTRUCTIONS = {
 
 const GEMINI_FALLBACK_MODELS = [
   'gemini-flash-lite-latest',
-  'gemini-3.5-flash-lite',
-  'gemini-3.6-flash',
+  'gemini-3-flash-preview',
+  'gemini-3.1-flash-lite',
   'gemini-3.8-flash',
 ];
+
+// Alias groups that resolve to the same backend model; avoid trying two aliases sequentially.
+const MODEL_EQUIVALENCE_GROUPS = {
+  'gemini-flash-lite-latest': '3.5-flash-lite',
+  'gemini-3.5-flash-lite': '3.5-flash-lite',
+  'gemini-3.1-flash-lite': '3.1-flash-lite',
+  'gemini-3.1-flash-lite-preview': '3.1-flash-lite',
+};
+
+const HEDGE_DELAY_MS = 2400;
+const TRANSIENT_COOLDOWN_MS = 45000;
+const NOT_FOUND_COOLDOWN_MS = 600000;
+
+const modelCooldownUntil = new Map();
+const unsupportedThinkingModels = new Set();
+
+function getModelTimeoutMs(textLength = 0) {
+  return Math.min(10000, Math.max(4500, 4500 + Math.floor(textLength / 250) * 500));
+}
+
+function getThinkingConfigForModel(model) {
+  if (!model || unsupportedThinkingModels.has(model)) return null;
+  if (/^gemini-2\.5-/i.test(model)) {
+    return { thinkingBudget: 0 };
+  }
+  if (/^gemini-3(?:\.1)?-flash(?:-lite)?(?:-preview)?$/i.test(model)) {
+    return { thinkingLevel: 'minimal' };
+  }
+  if (/^gemini-3\.[678]-flash$/i.test(model)) {
+    return { thinkingLevel: 'low' };
+  }
+  return null;
+}
+
+function buildCandidateModels(preferred) {
+  const raw = [preferred, ...GEMINI_FALLBACK_MODELS].filter(Boolean);
+  const seenModels = new Set();
+  const seenGroups = new Set();
+  const deduped = [];
+
+  for (const m of raw) {
+    if (seenModels.has(m)) continue;
+    const group = MODEL_EQUIVALENCE_GROUPS[m];
+    if (group && seenGroups.has(group)) continue;
+    seenModels.add(m);
+    if (group) seenGroups.add(group);
+    deduped.push(m);
+  }
+
+  const now = Date.now();
+  const healthy = [];
+  const cooling = [];
+  for (const m of deduped) {
+    const until = modelCooldownUntil.get(m) || 0;
+    if (until > now) {
+      cooling.push(m);
+    } else {
+      healthy.push(m);
+    }
+  }
+  return [...healthy, ...cooling];
+}
+
+function recordModelFailure(model, err) {
+  if (!model || !err || !err.transient) return;
+  const isUnavailable =
+    err.status === 404 || /not found|no longer available/i.test(err.message || '');
+  const duration = isUnavailable ? NOT_FOUND_COOLDOWN_MS : TRANSIENT_COOLDOWN_MS;
+  modelCooldownUntil.set(model, Date.now() + duration);
+}
+
+function clearModelCooldown(model) {
+  if (model) modelCooldownUntil.delete(model);
+}
+
+function combineAbortSignals(signals) {
+  const valid = signals.filter(Boolean);
+  if (valid.length === 0) return { signal: undefined, cleanup: () => {} };
+  if (valid.length === 1) return { signal: valid[0], cleanup: () => {} };
+
+  const controller = new AbortController();
+  const onAbort = (ev) => controller.abort(ev?.target?.reason);
+  for (const s of valid) {
+    if (s.aborted) {
+      controller.abort(s.reason);
+      return { signal: controller.signal, cleanup: () => {} };
+    }
+    s.addEventListener('abort', onAbort, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      for (const s of valid) {
+        s.removeEventListener('abort', onAbort);
+      }
+    },
+  };
+}
 
 function startsWithLowercaseLetter(text) {
   if (typeof text !== 'string') return false;
@@ -147,39 +245,160 @@ function isTransientGeminiError(status, message = '') {
   return /high demand|overloaded|unavailable|no longer available|not found|resource_exhausted/i.test(message);
 }
 
-async function callGeminiModel({ model, apiKey, prompt }) {
+async function callGeminiModel({ model, apiKey, prompt, timeoutMs = 5000, signal }) {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const thinkingConfig = getThinkingConfigForModel(model);
 
-  let response;
+  const doRequest = async (withThinking) => {
+    const generationConfig = {
+      temperature: 0.3,
+      responseMimeType: 'application/json',
+    };
+    if (withThinking && thinkingConfig) {
+      generationConfig.thinkingConfig = thinkingConfig;
+    }
+
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const { signal: combinedSignal, cleanup } = combineAbortSignals([signal, timeoutSignal]);
+
+    let response;
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          generationConfig,
+        }),
+        signal: combinedSignal,
+      });
+    } catch (networkErr) {
+      if (signal?.aborted) {
+        const abortErr = new Error('Terjemahan dibatalkan.');
+        abortErr.name = 'AbortError';
+        abortErr.abortedByCaller = true;
+        throw abortErr;
+      }
+      networkErr.transient = true;
+      throw networkErr;
+    } finally {
+      cleanup();
+    }
+
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const apiMsg = payload?.error?.message || `HTTP ${response.status}`;
+      if (withThinking && thinkingConfig && response.status === 400 && /thinking|invalid argument/i.test(apiMsg)) {
+        unsupportedThinkingModels.add(model);
+        return doRequest(false);
+      }
+      const err = new Error(`Gemini API error: ${apiMsg}`);
+      err.status = response.status;
+      err.transient = isTransientGeminiError(response.status, apiMsg);
+      throw err;
+    }
+
+    const rawText = payload?.candidates?.[0]?.content?.parts?.[0]?.text;
+    return parseAiJsonResponse(rawText);
+  };
+
+  return doRequest(Boolean(thinkingConfig));
+}
+
+async function runWithHedge({ primaryModel, secondaryModel, apiKey, prompt, timeoutMs, signal, hedgeDelayMs }) {
+  const primaryCtrl = new AbortController();
+  const secondaryCtrl = new AbortController();
+  const { signal: pSig, cleanup: pClean } = combineAbortSignals([signal, primaryCtrl.signal]);
+  const { signal: sSig, cleanup: sClean } = combineAbortSignals([signal, secondaryCtrl.signal]);
+
+  let hedgeTimer = null;
+  let secondaryStarted = false;
+  const triedModels = new Set([primaryModel]);
+
+  const invoke = (model, modelSignal) =>
+    callGeminiModel({ model, apiKey, prompt, timeoutMs, signal: modelSignal }).then(
+      (parsed) => {
+        clearModelCooldown(model);
+        return { model, parsed };
+      },
+      (err) => {
+        if (!err.abortedByCaller && !primaryCtrl.signal.aborted && !secondaryCtrl.signal.aborted) {
+          recordModelFailure(model, err);
+        }
+        throw err;
+      }
+    );
+
   try {
-    response = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        generationConfig: {
-          temperature: 0.3,
-          responseMimeType: 'application/json',
-        },
-      }),
-      signal: AbortSignal.timeout(8000),
+    const primaryPromise = invoke(primaryModel, pSig);
+
+    if (!secondaryModel || hedgeDelayMs <= 0) {
+      try {
+        return await primaryPromise;
+      } catch (err) {
+        err.triedModels = triedModels;
+        throw err;
+      }
+    }
+
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      let pending = 1;
+      let lastErr = null;
+
+      const finishWin = (winner, loserCtrl) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(hedgeTimer);
+        loserCtrl.abort();
+        resolve(winner);
+      };
+
+      const finishFail = (err) => {
+        if (settled) return;
+        if (err.abortedByCaller || !err.transient) {
+          settled = true;
+          clearTimeout(hedgeTimer);
+          primaryCtrl.abort();
+          secondaryCtrl.abort();
+          err.triedModels = triedModels;
+          reject(err);
+          return;
+        }
+        lastErr = err;
+        pending -= 1;
+        if (pending === 0) {
+          settled = true;
+          clearTimeout(hedgeTimer);
+          lastErr.triedModels = triedModels;
+          reject(lastErr);
+        }
+      };
+
+      primaryPromise.then(
+        (res) => finishWin(res, secondaryCtrl),
+        finishFail
+      );
+
+      hedgeTimer = setTimeout(() => {
+        if (settled || signal?.aborted) return;
+        secondaryStarted = true;
+        triedModels.add(secondaryModel);
+        pending += 1;
+        invoke(secondaryModel, sSig).then(
+          (res) => finishWin(res, primaryCtrl),
+          finishFail
+        );
+      }, hedgeDelayMs);
     });
-  } catch (networkErr) {
-    networkErr.transient = true;
-    throw networkErr;
+  } finally {
+    clearTimeout(hedgeTimer);
+    if (!secondaryStarted) {
+      secondaryCtrl.abort();
+    }
+    pClean();
+    sClean();
   }
-
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const apiMsg = payload?.error?.message || `HTTP ${response.status}`;
-    const err = new Error(`Gemini API error: ${apiMsg}`);
-    err.status = response.status;
-    err.transient = isTransientGeminiError(response.status, apiMsg);
-    throw err;
-  }
-
-  const rawText = payload?.candidates?.[0]?.content?.parts?.[0]?.text;
-  return parseAiJsonResponse(rawText);
 }
 
 async function translateWithGemini({
@@ -193,27 +412,58 @@ async function translateWithGemini({
   languages = [],
   geminiApiKey = '',
   geminiModel = 'gemini-flash-lite-latest',
+  signal,
+  hedgeDelayMs = HEDGE_DELAY_MS,
 }) {
   if (!geminiApiKey || !geminiApiKey.trim()) {
     throw new Error('Gemini API Key belum diisi. Buka Settings untuk memasukkan API Key gratis dari Google AI Studio.');
   }
 
   const preferred = (geminiModel || 'gemini-flash-lite-latest').trim();
-  const candidates = [...new Set([preferred, ...GEMINI_FALLBACK_MODELS])];
+  const candidates = buildCandidateModels(preferred);
   const prompt = buildPrompt({ text, sourceLang, targetLang, mode, tone, explain, languages, matchInputCasing });
   const apiKey = geminiApiKey.trim();
+  const timeoutMs = getModelTimeoutMs(text.length);
+
+  const formatResult = ({ model, parsed }) => ({
+    engine: 'gemini',
+    modelUsed: model,
+    ...parsed,
+    translation: applyInputCasing(parsed.translation, text, matchInputCasing),
+  });
 
   let lastError;
+  let triedModels = new Set();
+  try {
+    const first = await runWithHedge({
+      primaryModel: candidates[0],
+      secondaryModel: candidates[1],
+      apiKey,
+      prompt,
+      timeoutMs,
+      signal,
+      hedgeDelayMs,
+    });
+    return formatResult(first);
+  } catch (err) {
+    if (err.abortedByCaller || !err.transient) {
+      throw err;
+    }
+    if (err.triedModels) triedModels = err.triedModels;
+    lastError = err;
+  }
+
+  // Fallback sequentially through any models not already tried
   for (const model of candidates) {
+    if (triedModels.has(model)) continue;
+    if (signal?.aborted) break;
     try {
-      const parsed = await callGeminiModel({ model, apiKey, prompt });
-      return {
-        engine: 'gemini',
-        modelUsed: model,
-        ...parsed,
-        translation: applyInputCasing(parsed.translation, text, matchInputCasing),
-      };
+      const parsed = await callGeminiModel({ model, apiKey, prompt, timeoutMs, signal });
+      clearModelCooldown(model);
+      return formatResult({ model, parsed });
     } catch (err) {
+      if (err.abortedByCaller) throw err;
+      recordModelFailure(model, err);
       lastError = err;
       if (!err.transient) {
         throw err;
@@ -249,6 +499,11 @@ async function translateText(params) {
   return result;
 }
 
+function _resetModelHealthState() {
+  modelCooldownUntil.clear();
+  unsupportedThinkingModels.clear();
+}
+
 module.exports = {
   translateText,
   translateWithGemini,
@@ -256,4 +511,7 @@ module.exports = {
   parseAiJsonResponse,
   startsWithLowercaseLetter,
   applyInputCasing,
+  buildCandidateModels,
+  getThinkingConfigForModel,
+  _resetModelHealthState,
 };

@@ -3,6 +3,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('translateApi', {
   getState: () => ipcRenderer.invoke('app:get-state'),
   translate: (payload) => ipcRenderer.invoke('app:translate', payload),
+  cancelTranslate: () => ipcRenderer.invoke('app:cancel-translate'),
   saveSettings: (partial) => ipcRenderer.invoke('app:save-settings', partial),
   clearHistory: () => ipcRenderer.invoke('app:clear-history'),
   recordHistory: (item) => ipcRenderer.invoke('app:record-history', item),

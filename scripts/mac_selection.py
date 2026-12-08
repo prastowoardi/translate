@@ -205,18 +205,20 @@ def trigger_menu_copy():
         cf.CFRelease(ax_app)
 
 
-def wait_for_modifiers_release(timeout=0.55):
+def wait_for_modifiers_release(timeout=0.35):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         flags = cg.CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState)
         if (flags & MODIFIER_MASK) == 0:
             return True
-        time.sleep(0.015)
+        time.sleep(0.01)
     return (cg.CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & MODIFIER_MASK) == 0
 
 
-def send_cmd_key(keycode):
-    clean = wait_for_modifiers_release(0.55)
+def send_cmd_key(keycode, wait_modifiers=True):
+    clean = wait_for_modifiers_release(0.35) if wait_modifiers else (
+        (cg.CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & MODIFIER_MASK) == 0
+    )
     source = cg.CGEventSourceCreate(kCGEventSourceStatePrivate)
     tap = kCGHIDEventTap if clean else kCGSessionEventTap
     cmd_down = cg.CGEventCreateKeyboardEvent(source, KEY_COMMAND, True)
@@ -229,11 +231,11 @@ def send_cmd_key(keycode):
         cg.CGEventSetFlags(ev_up, kCGEventFlagMaskCommand)
         cg.CGEventSetFlags(cmd_up, 0)
         cg.CGEventPost(tap, cmd_down)
-        time.sleep(0.01)
+        time.sleep(0.008)
         cg.CGEventPost(tap, ev_down)
-        time.sleep(0.02)
+        time.sleep(0.015)
         cg.CGEventPost(tap, ev_up)
-        time.sleep(0.01)
+        time.sleep(0.008)
         cg.CGEventPost(tap, cmd_up)
     finally:
         if cmd_down:
@@ -248,20 +250,40 @@ def send_cmd_key(keycode):
             cf.CFRelease(source)
 
 
-def get_frontmost_pid():
-    try:
+_OBJC_STATE = None
+
+
+def _get_objc_state():
+    global _OBJC_STATE
+    if _OBJC_STATE is None:
         objc = ctypes.cdll.LoadLibrary('/usr/lib/libobjc.A.dylib')
         ctypes.cdll.LoadLibrary('/System/Library/Frameworks/AppKit.framework/AppKit')
         objc.objc_getClass.restype = ctypes.c_void_p
         objc.sel_registerName.restype = ctypes.c_void_p
-        msg_ptr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
-        msg_int = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
-        ws_cls = objc.objc_getClass(b'NSWorkspace')
-        ws = msg_ptr(ws_cls, objc.sel_registerName(b'sharedWorkspace'))
-        front = msg_ptr(ws, objc.sel_registerName(b'frontmostApplication'))
+        _OBJC_STATE = {
+            'msg_ptr': ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc)),
+            'msg_int': ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc)),
+            'msg_pid': ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32)(('objc_msgSend', objc)),
+            'msg_act': ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64)(('objc_msgSend', objc)),
+            'ws_cls': objc.objc_getClass(b'NSWorkspace'),
+            'ra_cls': objc.objc_getClass(b'NSRunningApplication'),
+            'sel_shared_ws': objc.sel_registerName(b'sharedWorkspace'),
+            'sel_front_app': objc.sel_registerName(b'frontmostApplication'),
+            'sel_pid': objc.sel_registerName(b'processIdentifier'),
+            'sel_run_pid': objc.sel_registerName(b'runningApplicationWithProcessIdentifier:'),
+            'sel_activate': objc.sel_registerName(b'activateWithOptions:'),
+        }
+    return _OBJC_STATE
+
+
+def get_frontmost_pid():
+    try:
+        st = _get_objc_state()
+        ws = st['msg_ptr'](st['ws_cls'], st['sel_shared_ws'])
+        front = st['msg_ptr'](ws, st['sel_front_app'])
         if not front:
             return 0
-        return int(msg_int(front, objc.sel_registerName(b'processIdentifier')) or 0)
+        return int(st['msg_int'](front, st['sel_pid']) or 0)
     except Exception:
         return 0
 
@@ -270,42 +292,74 @@ def activate_pid(pid):
     if not pid or pid <= 0:
         return False
     try:
-        objc = ctypes.cdll.LoadLibrary('/usr/lib/libobjc.A.dylib')
-        ctypes.cdll.LoadLibrary('/System/Library/Frameworks/AppKit.framework/AppKit')
-        objc.objc_getClass.restype = ctypes.c_void_p
-        objc.sel_registerName.restype = ctypes.c_void_p
-        msg_pid = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32)(('objc_msgSend', objc))
-        msg_act = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64)(('objc_msgSend', objc))
-        ra_cls = objc.objc_getClass(b'NSRunningApplication')
-        app_obj = msg_pid(ra_cls, objc.sel_registerName(b'runningApplicationWithProcessIdentifier:'), int(pid))
+        st = _get_objc_state()
+        app_obj = st['msg_pid'](st['ra_cls'], st['sel_run_pid'], int(pid))
         if not app_obj:
             return False
-        return bool(msg_act(app_obj, objc.sel_registerName(b'activateWithOptions:'), NSApplicationActivateIgnoringOtherApps))
+        return bool(st['msg_act'](app_obj, st['sel_activate'], NSApplicationActivateIgnoringOtherApps))
     except Exception:
         return False
 
 
-if __name__ == '__main__':
-    mode = sys.argv[1] if len(sys.argv) > 1 else 'read'
+def handle_command(mode, arg=''):
     if mode == 'check':
-        print('trusted' if app_services.AXIsProcessTrusted() else 'untrusted')
-    elif mode == 'ax':
-        sys.stdout.write(read_ax_selected_text())
-    elif mode == 'copy':
-        wait_for_modifiers_release(0.55)
+        return 'trusted' if app_services.AXIsProcessTrusted() else 'untrusted'
+    if mode == 'ax':
+        return read_ax_selected_text()
+    if mode == 'frontmost':
+        return str(get_frontmost_pid())
+    if mode == 'prep':
+        pid = get_frontmost_pid()
+        ax_text = read_ax_selected_text()
+        return f'{pid}\n{ax_text}'
+    if mode == 'copy':
+        wait_for_modifiers_release(0.35)
         if trigger_menu_copy():
-            sys.stdout.write('menu')
-        else:
-            send_cmd_key(KEY_C)
-            sys.stdout.write('key')
-    elif mode == 'copy-key':
-        send_cmd_key(KEY_C)
-        sys.stdout.write('key')
-    elif mode == 'frontmost':
-        sys.stdout.write(str(get_frontmost_pid()))
-    elif mode == 'paste':
-        target_pid = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 0
+            return 'menu'
+        send_cmd_key(KEY_C, wait_modifiers=False)
+        return 'key'
+    if mode == 'copy-key':
+        send_cmd_key(KEY_C, wait_modifiers=True)
+        return 'key'
+    if mode == 'paste':
+        target_pid = int(arg) if arg and str(arg).isdigit() else 0
         if target_pid > 0:
             activate_pid(target_pid)
-            time.sleep(0.08)
-        send_cmd_key(KEY_V)
+            time.sleep(0.06)
+        send_cmd_key(KEY_V, wait_modifiers=True)
+        return ''
+    return ''
+
+
+def run_daemon():
+    import json
+    # Pre-warm AppKit/objc handles once at startup
+    _get_objc_state()
+    sys.stdout.write('{"ready":true}\n')
+    sys.stdout.flush()
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        req_id = None
+        try:
+            req = json.loads(line)
+            req_id = req.get('id')
+            out = handle_command(req.get('cmd', ''), req.get('arg', ''))
+            sys.stdout.write(json.dumps({'id': req_id, 'out': out}) + '\n')
+        except Exception as exc:
+            sys.stdout.write(json.dumps({'id': req_id, 'out': '', 'error': str(exc)}) + '\n')
+        sys.stdout.flush()
+
+
+if __name__ == '__main__':
+    mode = sys.argv[1] if len(sys.argv) > 1 else 'read'
+    if mode == '--daemon':
+        run_daemon()
+    else:
+        arg = sys.argv[2] if len(sys.argv) > 2 else ''
+        out = handle_command(mode, arg)
+        if mode == 'check':
+            print(out)
+        elif out:
+            sys.stdout.write(out)

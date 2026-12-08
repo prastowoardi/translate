@@ -292,7 +292,7 @@ async function runTranslation({ saveHistory = true } = {}) {
     });
 
     // Ignore stale response if user kept typing
-    if (seq !== state.requestSeq) return;
+    if (seq !== state.requestSeq || res.aborted) return;
 
     if (!res.ok) {
       const needsKey = /API Key|Ollama/i.test(res.error || '');
@@ -581,6 +581,7 @@ function attachEvents() {
   el.btnClear.addEventListener('click', () => {
     clearTimeout(typeTranslateTimer);
     state.requestSeq++;
+    window.translateApi.cancelTranslate();
     el.sourceInput.value = '';
     el.outputCard.classList.add('hidden');
     el.explanationBox.classList.add('hidden');
@@ -602,6 +603,7 @@ function attachEvents() {
 
     if (!val) {
       state.requestSeq++;
+      window.translateApi.cancelTranslate();
       el.outputCard.classList.add('hidden');
       el.explanationBox.classList.add('hidden');
       state.lastTranslation = '';
@@ -615,7 +617,7 @@ function attachEvents() {
 
     typeTranslateTimer = setTimeout(() => {
       runTranslation({ saveHistory: false });
-    }, 500);
+    }, 350);
   });
 
   el.sourceInput.addEventListener('keydown', (e) => {

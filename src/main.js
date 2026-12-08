@@ -13,7 +13,7 @@ const {
 } = require('electron');
 const fs = require('fs');
 const path = require('path');
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const { createStore } = require('./services/store');
 const { normalizeShortcut } = require('./services/shortcuts');
 const { EXTRA_LANGUAGE_CATALOG } = require('./services/languages');
@@ -42,6 +42,7 @@ let ignoreNextClipboardChange = false;
 let lastExternalPid = 0;
 let isOpeningPopup = false;
 let isRestarting = false;
+let activeTranslateController = null;
 
 // Prevent multiple instances
 const gotTheLock = app.requestSingleInstanceLock();
@@ -226,7 +227,115 @@ function createMainWindow() {
 const MAC_SELECTION_SCRIPT = path.join(__dirname, '..', 'scripts', 'mac_selection.py');
 const MAC_PYTHON_BIN = isMac && fs.existsSync('/usr/bin/python3') ? '/usr/bin/python3' : 'python3';
 
-function runMacHelper(...args) {
+let macHelperProc = null;
+let macHelperReady = false;
+let macHelperSeq = 0;
+let macHelperStdoutBuf = '';
+const macHelperPending = new Map();
+
+function resetMacHelperState(reason = '') {
+  macHelperReady = false;
+  macHelperStdoutBuf = '';
+  for (const [, entry] of macHelperPending) {
+    clearTimeout(entry.timer);
+    entry.resolve(null);
+  }
+  macHelperPending.clear();
+  if (macHelperProc) {
+    try {
+      macHelperProc.kill();
+    } catch {
+      // Ignore kill errors
+    }
+    macHelperProc = null;
+  }
+  if (reason) {
+    console.warn(`[mac-helper] reset: ${reason}`);
+  }
+}
+
+function startMacHelperDaemon() {
+  if (!isMac || macHelperProc || app.isQuitting) return;
+  try {
+    const proc = spawn(MAC_PYTHON_BIN, [MAC_SELECTION_SCRIPT, '--daemon'], {
+      stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    macHelperProc = proc;
+    macHelperReady = false;
+    macHelperStdoutBuf = '';
+
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => {
+      macHelperStdoutBuf += chunk;
+      let nlIdx;
+      while ((nlIdx = macHelperStdoutBuf.indexOf('\n')) !== -1) {
+        const line = macHelperStdoutBuf.slice(0, nlIdx).trim();
+        macHelperStdoutBuf = macHelperStdoutBuf.slice(nlIdx + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg.ready) {
+          macHelperReady = true;
+          continue;
+        }
+        if (msg.id !== undefined && macHelperPending.has(msg.id)) {
+          const entry = macHelperPending.get(msg.id);
+          macHelperPending.delete(msg.id);
+          clearTimeout(entry.timer);
+          entry.resolve(typeof msg.out === 'string' ? msg.out : '');
+        }
+      }
+    });
+
+    proc.on('error', () => {
+      if (macHelperProc === proc) resetMacHelperState();
+    });
+    proc.on('exit', () => {
+      if (macHelperProc === proc) resetMacHelperState();
+    });
+  } catch {
+    macHelperProc = null;
+  }
+}
+
+function runMacHelperViaDaemon(cmd, arg = '') {
+  if (!macHelperProc || !macHelperReady || !macHelperProc.stdin.writable) {
+    return Promise.resolve(null);
+  }
+  const id = ++macHelperSeq;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      if (macHelperPending.has(id)) {
+        macHelperPending.delete(id);
+        resetMacHelperState(`timeout on ${cmd}`);
+        resolve(null);
+      }
+    }, 2500);
+
+    macHelperPending.set(id, { resolve, timer });
+    try {
+      macHelperProc.stdin.write(`${JSON.stringify({ id, cmd, arg })}\n`);
+    } catch {
+      clearTimeout(timer);
+      macHelperPending.delete(id);
+      resetMacHelperState(`write failed on ${cmd}`);
+      resolve(null);
+    }
+  });
+}
+
+async function runMacHelper(cmd, arg = '') {
+  const daemonOut = await runMacHelperViaDaemon(cmd, arg);
+  if (daemonOut !== null) return daemonOut;
+
+  // Ensure daemon is warming up for future calls
+  if (!macHelperProc) startMacHelperDaemon();
+
+  const args = arg !== '' ? [cmd, String(arg)] : [cmd];
   return new Promise((resolve) => {
     execFile(MAC_PYTHON_BIN, [MAC_SELECTION_SCRIPT, ...args], { timeout: 2500 }, (err, stdout) => {
       if (err) {
@@ -289,7 +398,7 @@ function triggerCopyShortcut(forceKey = false) {
   return Promise.resolve('none');
 }
 
-function waitForClipboardChange(baseline, timeoutMs = 450, intervalMs = 25) {
+function waitForClipboardChange(baseline, timeoutMs = 350, intervalMs = 10) {
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolve) => {
     const check = () => {
@@ -342,16 +451,16 @@ function syncClipboardWatcher() {
 
 async function copySelectionWithFallback(baseline, hasNonText) {
   let copyMethod = await triggerCopyShortcut();
-  let after = await waitForClipboardChange(baseline);
+  let after = await waitForClipboardChange(baseline, 350, 10);
   if (!after && isMac && copyMethod === 'menu') {
     copyMethod = `menu->${await triggerCopyShortcut(true)}`;
-    after = await waitForClipboardChange(baseline);
+    after = await waitForClipboardChange(baseline, 300, 10);
   }
   console.log(`[capture] axLen=0 hasNonText=${hasNonText} copyMethod=${copyMethod} afterLen=${after ? after.length : 0}`);
   return after;
 }
 
-async function captureSelectedText() {
+async function captureSelectedText({ preCapturedAx = null } = {}) {
   if (isMac) {
     const trusted = systemPreferences.isTrustedAccessibilityClient(false);
     if (!trusted) {
@@ -363,7 +472,7 @@ async function captureSelectedText() {
       };
     }
 
-    const axText = (await runMacHelper('ax')).trim();
+    const axText = (preCapturedAx !== null ? preCapturedAx : await runMacHelper('ax')).trim();
     if (axText) {
       console.log(`[capture] axLen=${axText.length}`);
       return { text: axText, warning: '' };
@@ -403,25 +512,40 @@ async function openPopup({ mode = 'read', captureSelection = false, autoTranslat
   isOpeningPopup = true;
 
   try {
-    if (isMac && (!mainWindow.isVisible() || !mainWindow.isFocused())) {
+    const settings = store.getSettings();
+    const shouldCaptureMacAx =
+      isMac && mode === 'read' && captureSelection && settings.autoCopySelection && systemPreferences.isTrustedAccessibilityClient(false);
+    let preCapturedAx = null;
+
+    if (isMac && (!mainWindow.isVisible() || !mainWindow.isFocused() || shouldCaptureMacAx)) {
       try {
-        const frontPid = parseInt((await runMacHelper('frontmost')).trim(), 10);
-        if (frontPid > 0 && frontPid !== process.pid) {
-          lastExternalPid = frontPid;
+        if (shouldCaptureMacAx) {
+          const prepRaw = await runMacHelper('prep');
+          const nlIdx = prepRaw.indexOf('\n');
+          const pidLine = nlIdx === -1 ? prepRaw : prepRaw.slice(0, nlIdx);
+          const frontPid = parseInt(pidLine.trim(), 10);
+          if (frontPid > 0 && frontPid !== process.pid) {
+            lastExternalPid = frontPid;
+          }
+          preCapturedAx = nlIdx === -1 ? '' : prepRaw.slice(nlIdx + 1);
+        } else {
+          const frontPid = parseInt((await runMacHelper('frontmost')).trim(), 10);
+          if (frontPid > 0 && frontPid !== process.pid) {
+            lastExternalPid = frontPid;
+          }
         }
       } catch {
         // Ignore frontmost detection failure
       }
     }
 
-    const settings = store.getSettings();
     let initialText = '';
     let warning = '';
 
     if (mode === 'read') {
       try {
         if (captureSelection && settings.autoCopySelection) {
-          const captured = await captureSelectedText();
+          const captured = await captureSelectedText({ preCapturedAx });
           initialText = captured.text;
           warning = captured.warning;
         }
@@ -557,7 +681,21 @@ function setupIpc() {
     };
   });
 
+  ipcMain.handle('app:cancel-translate', () => {
+    if (activeTranslateController) {
+      activeTranslateController.abort();
+      activeTranslateController = null;
+    }
+    return true;
+  });
+
   ipcMain.handle('app:translate', async (_event, payload) => {
+    if (activeTranslateController) {
+      activeTranslateController.abort();
+    }
+    const controller = new AbortController();
+    activeTranslateController = controller;
+
     try {
       const settings = store.getSettings();
       const result = await translateText({
@@ -571,6 +709,7 @@ function setupIpc() {
         languages: settings.languages,
         geminiApiKey: settings.geminiApiKey,
         geminiModel: settings.geminiModel,
+        signal: controller.signal,
       });
 
       const history =
@@ -588,7 +727,14 @@ function setupIpc() {
 
       return { ok: true, result, history };
     } catch (err) {
+      if (err.name === 'AbortError' || controller.signal.aborted) {
+        return { ok: false, aborted: true, error: '' };
+      }
       return { ok: false, error: err.message || 'Terjemahan gagal.' };
+    } finally {
+      if (activeTranslateController === controller) {
+        activeTranslateController = null;
+      }
     }
   });
 
@@ -768,6 +914,7 @@ app.whenReady().then(() => {
   applyLoginItemSetting(settings.launchAtLogin);
   if (isMac) {
     console.log('macOS Accessibility trusted:', systemPreferences.isTrustedAccessibilityClient(false));
+    startMacHelperDaemon();
   }
 
   if (process.argv.includes(RELAUNCH_OPEN_FLAG) && mainWindow) {
@@ -788,6 +935,11 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
 }
 
 app.on('will-quit', () => {
+  if (activeTranslateController) {
+    activeTranslateController.abort();
+    activeTranslateController = null;
+  }
+  resetMacHelperState();
   if (focusGuardTimer) clearInterval(focusGuardTimer);
   if (clipboardWatcher) clearInterval(clipboardWatcher);
   globalShortcut.unregisterAll();
