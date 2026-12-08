@@ -23,6 +23,8 @@ const isMac = process.platform === 'darwin';
 const isWin = process.platform === 'win32';
 
 const RELAUNCH_OPEN_FLAG = '--relaunch-open';
+const REOPEN_MARKER_FILE = '.reopen-popup';
+const MAC_LAUNCHD_LABEL = 'com.translate.app';
 
 const DEFAULT_SETTINGS_FALLBACK = {
   openOnTrayHover: true,
@@ -624,9 +626,65 @@ function buildTrayMenu() {
   return menu;
 }
 
+function cleanupAppResources() {
+  if (activeTranslateController) {
+    activeTranslateController.abort();
+    activeTranslateController = null;
+  }
+  resetMacHelperState();
+  if (focusGuardTimer) {
+    clearInterval(focusGuardTimer);
+    focusGuardTimer = null;
+  }
+  if (clipboardWatcher) {
+    clearInterval(clipboardWatcher);
+    clipboardWatcher = null;
+  }
+  globalShortcut.unregisterAll();
+  if (tray && !tray.isDestroyed()) {
+    tray.destroy();
+  }
+}
+
+function consumeReopenMarker() {
+  try {
+    const markerPath = path.join(app.getPath('userData'), REOPEN_MARKER_FILE);
+    if (fs.existsSync(markerPath)) {
+      fs.unlinkSync(markerPath);
+      return true;
+    }
+  } catch {
+    // Ignore marker read/unlink errors
+  }
+  return false;
+}
+
 function restartApp({ reopenPopup = false } = {}) {
   if (isRestarting) return false;
   isRestarting = true;
+
+  const isMacLaunchAgent = isMac && process.env.XPC_SERVICE_NAME === MAC_LAUNCHD_LABEL;
+  if (isMacLaunchAgent) {
+    if (reopenPopup) {
+      try {
+        fs.writeFileSync(path.join(app.getPath('userData'), REOPEN_MARKER_FILE), '1', 'utf8');
+      } catch {
+        // Ignore marker write error
+      }
+    }
+    app.isQuitting = true;
+    app.releaseSingleInstanceLock();
+    cleanupAppResources();
+    const uid = typeof process.getuid === 'function' ? process.getuid() : '';
+    const target = `gui/${uid}/${MAC_LAUNCHD_LABEL}`;
+    execFile('launchctl', ['kickstart', '-k', target], { timeout: 3000 }, (err) => {
+      if (err) {
+        // Fallback: non-zero exit triggers launchd KeepAlive SuccessfulExit=false restart
+        app.exit(1);
+      }
+    });
+    return true;
+  }
 
   const baseArgs = process.argv.slice(1).filter((arg) => arg !== RELAUNCH_OPEN_FLAG);
   const args = reopenPopup ? [...baseArgs, RELAUNCH_OPEN_FLAG] : baseArgs;
@@ -917,7 +975,8 @@ app.whenReady().then(() => {
     startMacHelperDaemon();
   }
 
-  if (process.argv.includes(RELAUNCH_OPEN_FLAG) && mainWindow) {
+  const shouldReopen = process.argv.includes(RELAUNCH_OPEN_FLAG) || consumeReopenMarker();
+  if (shouldReopen && mainWindow) {
     const showAfterRestart = () => openPopup({ mode: 'read', autoTranslate: false, fromTray: true });
     if (mainWindow.webContents.isLoading()) {
       mainWindow.webContents.once('did-finish-load', showAfterRestart);
@@ -935,17 +994,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
 }
 
 app.on('will-quit', () => {
-  if (activeTranslateController) {
-    activeTranslateController.abort();
-    activeTranslateController = null;
-  }
-  resetMacHelperState();
-  if (focusGuardTimer) clearInterval(focusGuardTimer);
-  if (clipboardWatcher) clearInterval(clipboardWatcher);
-  globalShortcut.unregisterAll();
-  if (tray && !tray.isDestroyed()) {
-    tray.destroy();
-  }
+  cleanupAppResources();
 });
 
 app.on('window-all-closed', (e) => {
