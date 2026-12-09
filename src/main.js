@@ -747,7 +747,7 @@ function setupIpc() {
     return true;
   });
 
-  ipcMain.handle('app:translate', async (_event, payload) => {
+  ipcMain.handle('app:translate', async (event, payload) => {
     if (activeTranslateController) {
       activeTranslateController.abort();
     }
@@ -756,6 +756,7 @@ function setupIpc() {
 
     try {
       const settings = store.getSettings();
+      const requestId = payload.requestId;
       const result = await translateText({
         text: payload.text,
         sourceLang: payload.sourceLang,
@@ -768,6 +769,14 @@ function setupIpc() {
         geminiApiKey: settings.geminiApiKey,
         geminiModel: settings.geminiModel,
         signal: controller.signal,
+        onChunk:
+          requestId !== undefined
+            ? (chunkText) => {
+                if (!controller.signal.aborted && !event.sender.isDestroyed()) {
+                  event.sender.send('translate:chunk', { requestId, text: chunkText });
+                }
+              }
+            : undefined,
       });
 
       const history =

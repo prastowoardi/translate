@@ -26,6 +26,7 @@ KEY_C = 8
 KEY_V = 9
 KEY_COMMAND = 55
 NSApplicationActivateIgnoringOtherApps = 1 << 1
+NSApplicationActivationPolicyProhibited = 2
 
 cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
 cf.CFStringCreateWithCString.restype = ctypes.c_void_p
@@ -260,8 +261,16 @@ def _get_objc_state():
         ctypes.cdll.LoadLibrary('/System/Library/Frameworks/AppKit.framework/AppKit')
         objc.objc_getClass.restype = ctypes.c_void_p
         objc.sel_registerName.restype = ctypes.c_void_p
+        msg_ptr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
+        msg_policy = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(('objc_msgSend', objc))
+        # Keep Python.app out of the Dock; otherwise loading AppKit registers it as a Foreground app.
+        ns_app_cls = objc.objc_getClass(b'NSApplication')
+        if ns_app_cls:
+            ns_app = msg_ptr(ns_app_cls, objc.sel_registerName(b'sharedApplication'))
+            if ns_app:
+                msg_policy(ns_app, objc.sel_registerName(b'setActivationPolicy:'), NSApplicationActivationPolicyProhibited)
         _OBJC_STATE = {
-            'msg_ptr': ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc)),
+            'msg_ptr': msg_ptr,
             'msg_int': ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc)),
             'msg_pid': ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32)(('objc_msgSend', objc)),
             'msg_act': ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64)(('objc_msgSend', objc)),

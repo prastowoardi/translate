@@ -7,6 +7,7 @@ const path = require('node:path');
 const { getDefaultLanguages, getLanguageName } = require('../src/services/languages');
 const {
   buildPrompt,
+  buildFastPrompt,
   parseAiJsonResponse,
   translateText,
   translateWithGemini,
@@ -226,7 +227,9 @@ test('buildCandidateModels deduplicates alias groups and getThinkingConfigForMod
   assert.equal(candidates.includes('gemini-3.5-flash-lite'), false);
   assert.deepEqual(candidates, [
     'gemini-flash-lite-latest',
+    'gemini-3.5-flash',
     'gemini-3-flash-preview',
+    'gemini-3.6-flash',
     'gemini-3.1-flash-lite',
     'gemini-3.8-flash',
   ]);
@@ -235,8 +238,153 @@ test('buildCandidateModels deduplicates alias groups and getThinkingConfigForMod
   assert.equal(getThinkingConfigForModel('gemini-3.5-flash-lite'), null);
   assert.deepEqual(getThinkingConfigForModel('gemini-3.1-flash-lite'), { thinkingLevel: 'minimal' });
   assert.deepEqual(getThinkingConfigForModel('gemini-3-flash-preview'), { thinkingLevel: 'minimal' });
-  assert.deepEqual(getThinkingConfigForModel('gemini-3.8-flash'), { thinkingLevel: 'low' });
+  assert.deepEqual(getThinkingConfigForModel('gemini-3.5-flash'), { thinkingLevel: 'minimal' });
+  assert.deepEqual(getThinkingConfigForModel('gemini-3.6-flash'), { thinkingLevel: 'minimal' });
+  assert.deepEqual(getThinkingConfigForModel('gemini-3.8-flash'), { thinkingLevel: 'minimal' });
   assert.deepEqual(getThinkingConfigForModel('gemini-2.5-flash-lite'), { thinkingBudget: 0 });
+});
+
+test('buildFastPrompt omits JSON schema and supports smart ID-EN + tone + casing', () => {
+  const prompt = buildFastPrompt({
+    text: 'besok kita meeting ya',
+    sourceLang: 'auto',
+    targetLang: 'id-en-auto',
+    tone: 'casual',
+    matchInputCasing: true,
+    languages: getDefaultLanguages(),
+  });
+  assert.match(prompt, /Output ONLY the translated text/);
+  assert.doesNotMatch(prompt, /targetLanguageUsed/);
+  assert.match(prompt, /Casual, friendly/);
+  assert.match(prompt, /Match input casing/);
+});
+
+test('translateWithGemini streams SSE chunks with progressive casing and demotes slow primary model', async () => {
+  _resetModelHealthState();
+  const origFetch = globalThis.fetch;
+  const requestedModels = [];
+
+  try {
+    globalThis.fetch = async (url, init) => {
+      const modelMatch = url.match(/models\/([^:]+):/);
+      const model = decodeURIComponent(modelMatch[1]);
+      requestedModels.push({ model, isStream: url.includes(':streamGenerateContent') });
+
+      if (model === 'gemini-flash-lite-latest') {
+        // Simulate stalled primary model until aborted by hedge winner
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+
+      const sseBody = new ReadableStream({
+        start(controller) {
+          const enc = new TextEncoder();
+          controller.enqueue(
+            enc.encode(
+              'data: ' +
+                JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Tomorrow ' }] } }] }) +
+                '\n\n'
+            )
+          );
+          controller.enqueue(
+            enc.encode(
+              'data: ' +
+                JSON.stringify({ candidates: [{ content: { parts: [{ text: 'we meet.' }] } }] }) +
+                '\n\n'
+            )
+          );
+          controller.close();
+        },
+      });
+
+      return new Response(sseBody, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    };
+
+    const chunks = [];
+    const res1 = await translateWithGemini({
+      text: 'besok kita ketemu.',
+      geminiApiKey: 'test-key',
+      geminiModel: 'gemini-flash-lite-latest',
+      hedgeDelayMs: 25,
+      onChunk: (txt) => chunks.push(txt),
+    });
+
+    assert.equal(res1.modelUsed, 'gemini-3.5-flash');
+    assert.equal(res1.translation, 'tomorrow we meet.');
+    assert.deepEqual(chunks, ['tomorrow ', 'tomorrow we meet.']);
+    assert.deepEqual(requestedModels, [
+      { model: 'gemini-flash-lite-latest', isStream: true },
+      { model: 'gemini-3.5-flash', isStream: true },
+    ]);
+
+    // Second call skips the slow primary model immediately
+    requestedModels.length = 0;
+    const chunks2 = [];
+    const res2 = await translateWithGemini({
+      text: 'besok kita ketemu lagi.',
+      geminiApiKey: 'test-key',
+      geminiModel: 'gemini-flash-lite-latest',
+      hedgeDelayMs: 25,
+      onChunk: (txt) => chunks2.push(txt),
+    });
+    assert.equal(res2.modelUsed, 'gemini-3.5-flash');
+    assert.deepEqual(requestedModels, [{ model: 'gemini-3.5-flash', isStream: true }]);
+
+    // Primary claiming win AFTER secondary starts must survive aborting secondary
+    _resetModelHealthState();
+    globalThis.fetch = async (url, init) => {
+      const modelMatch = url.match(/models\/([^:]+):/);
+      const model = decodeURIComponent(modelMatch[1]);
+      if (model === 'gemini-3.5-flash') {
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+      const sseBody = new ReadableStream({
+        start(controller) {
+          const enc = new TextEncoder();
+          setTimeout(() => {
+            controller.enqueue(
+              enc.encode('data: ' + JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Fast ' }] } }] }) + '\n\n')
+            );
+          }, 30);
+          setTimeout(() => {
+            controller.enqueue(
+              enc.encode('data: ' + JSON.stringify({ candidates: [{ content: { parts: [{ text: 'win.' }] } }] }) + '\n\n')
+            );
+            controller.close();
+          }, 60);
+        },
+      });
+      return new Response(sseBody, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    };
+    const chunks3 = [];
+    const res3 = await translateWithGemini({
+      text: 'tes balapan.',
+      geminiApiKey: 'test-key',
+      geminiModel: 'gemini-flash-lite-latest',
+      hedgeDelayMs: 10,
+      onChunk: (txt) => chunks3.push(txt),
+    });
+    assert.equal(res3.modelUsed, 'gemini-flash-lite-latest');
+    assert.equal(res3.translation, 'fast win.');
+    assert.deepEqual(chunks3, ['fast ', 'fast win.']);
+  } finally {
+    globalThis.fetch = origFetch;
+    _resetModelHealthState();
+  }
 });
 
 test('translateWithGemini cools down failing model, retries without unsupported thinkingConfig, and honors abort signal', async () => {
@@ -258,7 +406,7 @@ test('translateWithGemini cools down failing model, retries without unsupported 
         });
       }
 
-      if (model === 'gemini-3-flash-preview' && body.generationConfig.thinkingConfig) {
+      if (model === 'gemini-3.5-flash' && body.generationConfig.thinkingConfig) {
         return new Response(JSON.stringify({ error: { message: 'Invalid argument: thinking not supported' } }), {
           status: 400,
           headers: { 'Content-Type': 'application/json' },
@@ -294,15 +442,15 @@ test('translateWithGemini cools down failing model, retries without unsupported 
       geminiModel: 'gemini-flash-lite-latest',
       hedgeDelayMs: 0,
     });
-    assert.equal(res1.modelUsed, 'gemini-3-flash-preview');
+    assert.equal(res1.modelUsed, 'gemini-3.5-flash');
     assert.equal(res1.translation, 'Halo dunia');
-    // 503 on flash-lite -> 400 with thinking on 3-flash-preview -> 200 without thinking on 3-flash-preview
+    // 503 on flash-lite -> 400 with thinking on 3.5-flash -> 200 without thinking on 3.5-flash
     assert.deepEqual(
       calls.map((c) => [c.model, Boolean(c.thinkingConfig)]),
       [
         ['gemini-flash-lite-latest', false],
-        ['gemini-3-flash-preview', true],
-        ['gemini-3-flash-preview', false],
+        ['gemini-3.5-flash', true],
+        ['gemini-3.5-flash', false],
       ]
     );
 
@@ -314,10 +462,10 @@ test('translateWithGemini cools down failing model, retries without unsupported 
       geminiModel: 'gemini-flash-lite-latest',
       hedgeDelayMs: 0,
     });
-    assert.equal(res2.modelUsed, 'gemini-3-flash-preview');
+    assert.equal(res2.modelUsed, 'gemini-3.5-flash');
     assert.deepEqual(
       calls.map((c) => [c.model, Boolean(c.thinkingConfig)]),
-      [['gemini-3-flash-preview', false]]
+      [['gemini-3.5-flash', false]]
     );
 
     // Caller abort cancels immediately without fallback

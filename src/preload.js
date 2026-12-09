@@ -21,6 +21,11 @@ contextBridge.exposeInMainWorld('translateApi', {
     ipcRenderer.on('popup:opened', listener);
     return () => ipcRenderer.removeListener('popup:opened', listener);
   },
+  onTranslateChunk: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('translate:chunk', listener);
+    return () => ipcRenderer.removeListener('translate:chunk', listener);
+  },
   onOpenSettings: (callback) => {
     const listener = () => callback();
     ipcRenderer.on('popup:open-settings', listener);

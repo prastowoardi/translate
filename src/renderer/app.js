@@ -282,6 +282,7 @@ async function runTranslation({ saveHistory = true } = {}) {
 
   try {
     const res = await window.translateApi.translate({
+      requestId: seq,
       text,
       sourceLang: el.sourceLangSelect.value,
       targetLang: el.targetLangSelect.value,
@@ -295,6 +296,7 @@ async function runTranslation({ saveHistory = true } = {}) {
     if (seq !== state.requestSeq || res.aborted) return;
 
     if (!res.ok) {
+      el.outputCard.classList.add('hidden');
       const needsKey = /API Key|Ollama/i.test(res.error || '');
       showError(res.error || 'Terjemahan gagal.', needsKey);
       return;
@@ -617,7 +619,7 @@ function attachEvents() {
 
     typeTranslateTimer = setTimeout(() => {
       runTranslation({ saveHistory: false });
-    }, 350);
+    }, 400);
   });
 
   el.sourceInput.addEventListener('keydown', (e) => {
@@ -845,6 +847,17 @@ async function init() {
     el.sourceInput.focus();
     if (autoTranslate && el.sourceInput.value.trim()) {
       runTranslation();
+    }
+  });
+
+  window.translateApi.onTranslateChunk(({ requestId, text }) => {
+    if (requestId !== state.requestSeq || !state.isTranslating || typeof text !== 'string') return;
+    el.outputText.textContent = text;
+    if (el.outputCard.classList.contains('hidden')) {
+      el.explanationBox.classList.add('hidden');
+      el.detectedBadge.textContent = 'GEMINI';
+      el.outputCard.classList.remove('hidden');
+      syncWindowSize();
     }
   });
 

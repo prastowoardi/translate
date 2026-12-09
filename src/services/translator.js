@@ -23,7 +23,9 @@ const TONE_INSTRUCTIONS = {
 
 const GEMINI_FALLBACK_MODELS = [
   'gemini-flash-lite-latest',
+  'gemini-3.5-flash',
   'gemini-3-flash-preview',
+  'gemini-3.6-flash',
   'gemini-3.1-flash-lite',
   'gemini-3.8-flash',
 ];
@@ -36,9 +38,11 @@ const MODEL_EQUIVALENCE_GROUPS = {
   'gemini-3.1-flash-lite-preview': '3.1-flash-lite',
 };
 
-const HEDGE_DELAY_MS = 2400;
+const HEDGE_DELAY_MS = 1400;
 const TRANSIENT_COOLDOWN_MS = 45000;
+const SLOW_COOLDOWN_MS = 180000;
 const NOT_FOUND_COOLDOWN_MS = 600000;
+const DAILY_QUOTA_COOLDOWN_MS = 3600000;
 
 const modelCooldownUntil = new Map();
 const unsupportedThinkingModels = new Set();
@@ -52,11 +56,11 @@ function getThinkingConfigForModel(model) {
   if (/^gemini-2\.5-/i.test(model)) {
     return { thinkingBudget: 0 };
   }
-  if (/^gemini-3(?:\.1)?-flash(?:-lite)?(?:-preview)?$/i.test(model)) {
-    return { thinkingLevel: 'minimal' };
+  if (/^gemini-3\.5-flash-lite$/i.test(model)) {
+    return null;
   }
-  if (/^gemini-3\.[678]-flash$/i.test(model)) {
-    return { thinkingLevel: 'low' };
+  if (/^gemini-3(?:\.\d+)?-flash(?:-lite)?(?:-preview)?$/i.test(model)) {
+    return { thinkingLevel: 'minimal' };
   }
   return null;
 }
@@ -92,10 +96,26 @@ function buildCandidateModels(preferred) {
 
 function recordModelFailure(model, err) {
   if (!model || !err || !err.transient) return;
+  const msg = err.message || '';
   const isUnavailable =
-    err.status === 404 || /not found|no longer available/i.test(err.message || '');
-  const duration = isUnavailable ? NOT_FOUND_COOLDOWN_MS : TRANSIENT_COOLDOWN_MS;
+    err.status === 404 || /not found|no longer available/i.test(msg);
+  const isDailyQuota =
+    err.status === 429 && /per\s*day|PerDay/i.test(msg);
+  const duration = isUnavailable
+    ? NOT_FOUND_COOLDOWN_MS
+    : isDailyQuota
+      ? DAILY_QUOTA_COOLDOWN_MS
+      : TRANSIENT_COOLDOWN_MS;
   modelCooldownUntil.set(model, Date.now() + duration);
+}
+
+function recordSlowModel(model) {
+  if (!model) return;
+  const existing = modelCooldownUntil.get(model) || 0;
+  const target = Date.now() + SLOW_COOLDOWN_MS;
+  if (target > existing) {
+    modelCooldownUntil.set(model, target);
+  }
 }
 
 function clearModelCooldown(model) {
@@ -209,6 +229,30 @@ function buildPrompt({ text, sourceLang, targetLang, tone, explain, languages, m
   return lines.join('\n');
 }
 
+function buildFastPrompt({ text, sourceLang, targetLang, tone, languages, matchInputCasing = true }) {
+  const isSmartIdEn = targetLang === 'id-en-auto';
+  const targetName = isSmartIdEn ? 'English or Indonesian' : getLanguageName(targetLang, languages);
+  const sourceName = sourceLang && sourceLang !== 'auto' ? getLanguageName(sourceLang, languages) : 'auto-detected language';
+  const toneGuide = TONE_INSTRUCTIONS[tone] || TONE_INSTRUCTIONS.natural;
+
+  const taskInstruction = isSmartIdEn
+    ? `Auto-detect the message language. If Indonesian, translate to natural English (${toneGuide}). Otherwise translate to natural Indonesian (${toneGuide}).`
+    : `Translate from ${sourceName} to ${targetName} (${toneGuide}).`;
+
+  const lines = [
+    taskInstruction,
+    'Preserve emojis, formatting, line breaks, @mentions, URLs, and technical/product terms.',
+  ];
+  if (matchInputCasing) {
+    lines.push(
+      'Match input casing: if input starts lowercase, start lowercase and avoid capitalizing after sentence punctuation (keep acronyms like OK, API, URL uppercase).'
+    );
+  }
+  lines.push('Output ONLY the translated text, with no quotes or extra commentary.', '', text);
+
+  return lines.join('\n');
+}
+
 function parseAiJsonResponse(rawText) {
   if (!rawText || typeof rawText !== 'string') {
     throw new Error('Respons AI kosong.');
@@ -245,15 +289,24 @@ function isTransientGeminiError(status, message = '') {
   return /high demand|overloaded|unavailable|no longer available|not found|resource_exhausted/i.test(message);
 }
 
-async function callGeminiModel({ model, apiKey, prompt, timeoutMs = 5000, signal }) {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+function extractGeminiPartsText(candidateContainer) {
+  const parts = candidateContainer?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return '';
+  return parts.map((p) => (typeof p?.text === 'string' ? p.text : '')).join('');
+}
+
+async function sendGeminiRequest({ model, apiKey, prompt, timeoutMs = 5000, signal, stream = false, responseMimeType = '' }) {
+  const action = stream ? 'streamGenerateContent?alt=sse&' : 'generateContent?';
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:${action}key=${encodeURIComponent(apiKey)}`;
   const thinkingConfig = getThinkingConfigForModel(model);
 
   const doRequest = async (withThinking) => {
     const generationConfig = {
       temperature: 0.3,
-      responseMimeType: 'application/json',
     };
+    if (responseMimeType) {
+      generationConfig.responseMimeType = responseMimeType;
+    }
     if (withThinking && thinkingConfig) {
       generationConfig.thinkingConfig = thinkingConfig;
     }
@@ -273,6 +326,7 @@ async function callGeminiModel({ model, apiKey, prompt, timeoutMs = 5000, signal
         signal: combinedSignal,
       });
     } catch (networkErr) {
+      cleanup();
       if (signal?.aborted) {
         const abortErr = new Error('Terjemahan dibatalkan.');
         abortErr.name = 'AbortError';
@@ -281,12 +335,11 @@ async function callGeminiModel({ model, apiKey, prompt, timeoutMs = 5000, signal
       }
       networkErr.transient = true;
       throw networkErr;
-    } finally {
-      cleanup();
     }
 
-    const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      cleanup();
       const apiMsg = payload?.error?.message || `HTTP ${response.status}`;
       if (withThinking && thinkingConfig && response.status === 400 && /thinking|invalid argument/i.test(apiMsg)) {
         unsupportedThinkingModels.add(model);
@@ -298,14 +351,126 @@ async function callGeminiModel({ model, apiKey, prompt, timeoutMs = 5000, signal
       throw err;
     }
 
-    const rawText = payload?.candidates?.[0]?.content?.parts?.[0]?.text;
-    return parseAiJsonResponse(rawText);
+    return { response, cleanup };
   };
 
   return doRequest(Boolean(thinkingConfig));
 }
 
-async function runWithHedge({ primaryModel, secondaryModel, apiKey, prompt, timeoutMs, signal, hedgeDelayMs }) {
+async function callGeminiModel({ model, apiKey, prompt, timeoutMs = 5000, signal }) {
+  const { response, cleanup } = await sendGeminiRequest({
+    model,
+    apiKey,
+    prompt,
+    timeoutMs,
+    signal,
+    stream: false,
+    responseMimeType: 'application/json',
+  });
+  try {
+    const payload = await response.json().catch(() => ({}));
+    const rawText = extractGeminiPartsText(payload);
+    return parseAiJsonResponse(rawText);
+  } finally {
+    cleanup();
+  }
+}
+
+async function readGeminiSseStream(response, onText) {
+  const contentType = response.headers?.get?.('content-type') || '';
+  if (!response.body || (contentType && !contentType.includes('text/event-stream'))) {
+    const payload = await response.json().catch(() => ({}));
+    const text = extractGeminiPartsText(payload).trim();
+    if (!text) throw new Error('Respons AI kosong.');
+    if (onText) onText(text);
+    return text;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let fullText = '';
+
+  const processLine = (rawLine) => {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) return;
+    const jsonStr = line.slice(5).trim();
+    if (!jsonStr || jsonStr === '[DONE]') return;
+    let parsed;
+    try {
+      parsed = JSON.parse(jsonStr);
+    } catch {
+      return;
+    }
+    const delta = extractGeminiPartsText(parsed);
+    if (delta) {
+      fullText += delta;
+      if (onText) onText(fullText);
+    }
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let nlIdx;
+      while ((nlIdx = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, nlIdx);
+        buffer = buffer.slice(nlIdx + 1);
+        processLine(line);
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      processLine(buffer);
+    }
+  } finally {
+    reader.releaseLock?.();
+  }
+
+  const trimmed = fullText.trim();
+  if (!trimmed) {
+    throw new Error('Respons AI kosong.');
+  }
+  return trimmed;
+}
+
+async function callGeminiModelStream({ model, apiKey, prompt, timeoutMs = 5000, signal, sourceLang, targetLang, onText }) {
+  const { response, cleanup } = await sendGeminiRequest({
+    model,
+    apiKey,
+    prompt,
+    timeoutMs,
+    signal,
+    stream: true,
+    responseMimeType: '',
+  });
+  try {
+    const translation = await readGeminiSseStream(response, onText);
+    return {
+      translation,
+      detectedLanguage: sourceLang && sourceLang !== 'auto' ? sourceLang : '',
+      targetLanguageUsed: targetLang && targetLang !== 'id-en-auto' ? targetLang : '',
+      explanation: '',
+    };
+  } catch (err) {
+    if (signal?.aborted) {
+      const abortErr = new Error('Terjemahan dibatalkan.');
+      abortErr.name = 'AbortError';
+      abortErr.abortedByCaller = true;
+      throw abortErr;
+    }
+    if (err.transient === undefined) {
+      err.transient = true;
+    }
+    throw err;
+  } finally {
+    cleanup();
+  }
+}
+
+async function runWithHedge({ primaryModel, secondaryModel, apiKey, prompt, timeoutMs, signal, hedgeDelayMs, stream = false, sourceLang, targetLang, onStreamProgress }) {
   const primaryCtrl = new AbortController();
   const secondaryCtrl = new AbortController();
   const { signal: pSig, cleanup: pClean } = combineAbortSignals([signal, primaryCtrl.signal]);
@@ -315,26 +480,31 @@ async function runWithHedge({ primaryModel, secondaryModel, apiKey, prompt, time
   let secondaryStarted = false;
   const triedModels = new Set([primaryModel]);
 
-  const invoke = (model, modelSignal) =>
-    callGeminiModel({ model, apiKey, prompt, timeoutMs, signal: modelSignal }).then(
+  const invoke = (model, ownCtrl, modelSignal, onText) => {
+    const reqPromise = stream
+      ? callGeminiModelStream({ model, apiKey, prompt, timeoutMs, signal: modelSignal, sourceLang, targetLang, onText })
+      : callGeminiModel({ model, apiKey, prompt, timeoutMs, signal: modelSignal });
+    return reqPromise.then(
       (parsed) => {
         clearModelCooldown(model);
         return { model, parsed };
       },
       (err) => {
-        if (!err.abortedByCaller && !primaryCtrl.signal.aborted && !secondaryCtrl.signal.aborted) {
+        if (err.abortedByCaller && !signal?.aborted) {
+          err.abortedByCaller = false;
+        }
+        if (!err.abortedByCaller && !ownCtrl.signal.aborted) {
           recordModelFailure(model, err);
         }
         throw err;
       }
     );
+  };
 
   try {
-    const primaryPromise = invoke(primaryModel, pSig);
-
     if (!secondaryModel || hedgeDelayMs <= 0) {
       try {
-        return await primaryPromise;
+        return await invoke(primaryModel, primaryCtrl, pSig, (partial) => onStreamProgress?.(partial));
       } catch (err) {
         err.triedModels = triedModels;
         throw err;
@@ -342,21 +512,35 @@ async function runWithHedge({ primaryModel, secondaryModel, apiKey, prompt, time
     }
 
     return await new Promise((resolve, reject) => {
+      let winnerClaimedBy = null;
       let settled = false;
       let pending = 1;
       let lastErr = null;
 
-      const finishWin = (winner, loserCtrl) => {
-        if (settled) return;
-        settled = true;
+      const claimWinner = (model, loserCtrl) => {
+        if (winnerClaimedBy) return winnerClaimedBy === model;
+        winnerClaimedBy = model;
         clearTimeout(hedgeTimer);
         loserCtrl.abort();
+        if (model === secondaryModel) {
+          recordSlowModel(primaryModel);
+        }
+        return true;
+      };
+
+      const finishWin = (winner, loserCtrl) => {
+        if (settled) return;
+        claimWinner(winner.model, loserCtrl);
+        settled = true;
         resolve(winner);
       };
 
-      const finishFail = (err) => {
+      const finishFail = (model, err) => {
         if (settled) return;
-        if (err.abortedByCaller || !err.transient) {
+        if (winnerClaimedBy && winnerClaimedBy !== model && !signal?.aborted) {
+          return;
+        }
+        if (err.abortedByCaller || !err.transient || winnerClaimedBy === model) {
           settled = true;
           clearTimeout(hedgeTimer);
           primaryCtrl.abort();
@@ -375,19 +559,27 @@ async function runWithHedge({ primaryModel, secondaryModel, apiKey, prompt, time
         }
       };
 
-      primaryPromise.then(
+      invoke(primaryModel, primaryCtrl, pSig, (partial) => {
+        if (claimWinner(primaryModel, secondaryCtrl)) {
+          onStreamProgress?.(partial);
+        }
+      }).then(
         (res) => finishWin(res, secondaryCtrl),
-        finishFail
+        (err) => finishFail(primaryModel, err)
       );
 
       hedgeTimer = setTimeout(() => {
-        if (settled || signal?.aborted) return;
+        if (settled || winnerClaimedBy || signal?.aborted) return;
         secondaryStarted = true;
         triedModels.add(secondaryModel);
         pending += 1;
-        invoke(secondaryModel, sSig).then(
+        invoke(secondaryModel, secondaryCtrl, sSig, (partial) => {
+          if (claimWinner(secondaryModel, primaryCtrl)) {
+            onStreamProgress?.(partial);
+          }
+        }).then(
           (res) => finishWin(res, primaryCtrl),
-          finishFail
+          (err) => finishFail(secondaryModel, err)
         );
       }, hedgeDelayMs);
     });
@@ -414,6 +606,7 @@ async function translateWithGemini({
   geminiModel = 'gemini-flash-lite-latest',
   signal,
   hedgeDelayMs = HEDGE_DELAY_MS,
+  onChunk,
 }) {
   if (!geminiApiKey || !geminiApiKey.trim()) {
     throw new Error('Gemini API Key belum diisi. Buka Settings untuk memasukkan API Key gratis dari Google AI Studio.');
@@ -421,9 +614,17 @@ async function translateWithGemini({
 
   const preferred = (geminiModel || 'gemini-flash-lite-latest').trim();
   const candidates = buildCandidateModels(preferred);
-  const prompt = buildPrompt({ text, sourceLang, targetLang, mode, tone, explain, languages, matchInputCasing });
+  const useFastStream = typeof onChunk === 'function' && !explain;
+  const prompt = useFastStream
+    ? buildFastPrompt({ text, sourceLang, targetLang, tone, languages, matchInputCasing })
+    : buildPrompt({ text, sourceLang, targetLang, mode, tone, explain, languages, matchInputCasing });
   const apiKey = geminiApiKey.trim();
   const timeoutMs = getModelTimeoutMs(text.length);
+  const overallDeadline = Date.now() + Math.max(8500, timeoutMs * 2);
+
+  const emitChunk = useFastStream
+    ? (partial) => onChunk(applyInputCasing(partial, text, matchInputCasing))
+    : undefined;
 
   const formatResult = ({ model, parsed }) => ({
     engine: 'gemini',
@@ -443,6 +644,10 @@ async function translateWithGemini({
       timeoutMs,
       signal,
       hedgeDelayMs,
+      stream: useFastStream,
+      sourceLang,
+      targetLang,
+      onStreamProgress: emitChunk,
     });
     return formatResult(first);
   } catch (err) {
@@ -453,12 +658,17 @@ async function translateWithGemini({
     lastError = err;
   }
 
-  // Fallback sequentially through any models not already tried
+  // Fallback sequentially through any models not already tried, bounded by overall budget
   for (const model of candidates) {
     if (triedModels.has(model)) continue;
     if (signal?.aborted) break;
+    const remainingMs = overallDeadline - Date.now();
+    if (remainingMs < 1000) break;
+    const attemptTimeoutMs = Math.min(timeoutMs, remainingMs);
     try {
-      const parsed = await callGeminiModel({ model, apiKey, prompt, timeoutMs, signal });
+      const parsed = useFastStream
+        ? await callGeminiModelStream({ model, apiKey, prompt, timeoutMs: attemptTimeoutMs, signal, sourceLang, targetLang, onText: emitChunk })
+        : await callGeminiModel({ model, apiKey, prompt, timeoutMs: attemptTimeoutMs, signal });
       clearModelCooldown(model);
       return formatResult({ model, parsed });
     } catch (err) {
@@ -508,6 +718,7 @@ module.exports = {
   translateText,
   translateWithGemini,
   buildPrompt,
+  buildFastPrompt,
   parseAiJsonResponse,
   startsWithLowercaseLetter,
   applyInputCasing,
