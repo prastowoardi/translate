@@ -23,6 +23,7 @@ const {
   eventToShortcut,
   matchesShortcutEvent,
   formatShortcutForDisplay,
+  hasMacOptionSymbolRisk,
 } = require('../src/services/shortcuts');
 
 test('default languages include Indonesian, English, Chinese Simplified and Traditional', () => {
@@ -129,12 +130,37 @@ test('store defaults include customizable shortcutPasteToChat and persist update
   try {
     const store = createStore(tmpDir);
     const initial = store.getSettings();
-    assert.equal(initial.shortcutTranslate, 'Alt+Shift+E');
+    assert.equal(initial.shortcutTranslate, 'CommandOrControl+Shift+E');
     assert.equal(initial.shortcutPasteToChat, 'CommandOrControl+Shift+Enter');
 
     const updated = store.saveSettings({ shortcutPasteToChat: 'Alt+Enter' });
     assert.equal(updated.shortcutPasteToChat, 'Alt+Enter');
     assert.equal(store.getSettings().shortcutPasteToChat, 'Alt+Enter');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('store migrates legacy Alt+Shift+E on macOS once while preserving explicit user choice later', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'translate-migrate-test-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, 'settings.json'),
+      JSON.stringify({ shortcutTranslate: 'Alt+Shift+E' }, null, 2),
+      'utf8'
+    );
+    const store = createStore(tmpDir);
+    const migrated = store.getSettings();
+    if (process.platform === 'darwin') {
+      assert.equal(migrated.shortcutTranslate, 'CommandOrControl+Shift+E');
+      assert.equal(migrated.shortcutSafeMigrated, true);
+    } else {
+      assert.equal(migrated.shortcutTranslate, 'Alt+Shift+E');
+    }
+
+    const explicit = store.saveSettings({ shortcutTranslate: 'Alt+Shift+E' });
+    assert.equal(explicit.shortcutTranslate, 'Alt+Shift+E');
+    assert.equal(store.getSettings().shortcutTranslate, 'Alt+Shift+E');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -167,6 +193,13 @@ test('shortcuts normalize, format, record from events, and match including Optio
   // Plain key without modifier is rejected (except F1-F12)
   assert.equal(eventToShortcut({ key: 'a', code: 'KeyA', metaKey: false, ctrlKey: false, altKey: false, shiftKey: false }, 'darwin'), '');
   assert.equal(eventToShortcut({ key: 'F4', code: 'F4', metaKey: false, ctrlKey: false, altKey: false, shiftKey: false }, 'darwin'), 'F4');
+
+  // macOS Option+letter symbol risk detection
+  assert.equal(hasMacOptionSymbolRisk('Alt+Shift+E', 'darwin'), true);
+  assert.equal(hasMacOptionSymbolRisk('Alt+E', 'darwin'), true);
+  assert.equal(hasMacOptionSymbolRisk('Alt+Shift+Enter', 'darwin'), false);
+  assert.equal(hasMacOptionSymbolRisk('CommandOrControl+Shift+E', 'darwin'), false);
+  assert.equal(hasMacOptionSymbolRisk('Alt+Shift+E', 'win32'), false);
 });
 
 test('applyInputCasing lowercases initial letter only when input starts lowercase and preserves acronyms/brands', () => {

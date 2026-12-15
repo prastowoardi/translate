@@ -6,7 +6,7 @@ const DEFAULT_SETTINGS = {
   engine: 'gemini',
   geminiApiKey: '',
   geminiModel: 'gemini-flash-lite-latest',
-  shortcutTranslate: 'Alt+Shift+E',
+  shortcutTranslate: 'CommandOrControl+Shift+E',
   shortcutPasteToChat: 'CommandOrControl+Shift+Enter',
   shortcutReply: 'Alt+Shift+R',
   autoCopySelection: true,
@@ -54,6 +54,15 @@ function createStore(dataDir) {
       ...saved,
       engine: 'gemini',
     };
+    if (
+      process.platform === 'darwin' &&
+      !saved.shortcutSafeMigrated &&
+      (saved.shortcutTranslate === 'Alt+Shift+E' || saved.shortcutTranslate === 'Alt+Shift+T')
+    ) {
+      merged.shortcutTranslate = DEFAULT_SETTINGS.shortcutTranslate;
+      merged.shortcutSafeMigrated = true;
+      writeJson(settingsPath, merged);
+    }
     if (!Array.isArray(merged.languages) || merged.languages.length === 0) {
       merged.languages = getDefaultLanguages();
     }
@@ -67,6 +76,9 @@ function createStore(dataDir) {
       ...partial,
       engine: 'gemini',
     };
+    if (partial.shortcutTranslate !== undefined) {
+      updated.shortcutSafeMigrated = true;
+    }
     if (!Array.isArray(updated.languages) || updated.languages.length === 0) {
       updated.languages = getDefaultLanguages();
     }

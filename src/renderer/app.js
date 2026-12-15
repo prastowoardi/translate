@@ -385,7 +385,7 @@ function renderHistory() {
 }
 
 async function saveAllSettings(msg = 'Tersimpan') {
-  const shortcutTranslate = (el.inpShortcutRead.dataset.accel || '').trim() || 'Alt+Shift+E';
+  const shortcutTranslate = (el.inpShortcutRead.dataset.accel || '').trim() || 'CommandOrControl+Shift+E';
   const shortcutPasteToChat = (el.inpShortcutPaste.dataset.accel || '').trim() || 'CommandOrControl+Shift+Enter';
 
   const res = await window.translateApi.saveSettings({
@@ -409,15 +409,20 @@ async function saveAllSettings(msg = 'Tersimpan') {
   renderEnginePills();
   renderLanguageControls();
 
-  el.settingsSavedMsg.textContent =
+  const optionRisk = window.TranslateShortcuts.hasMacOptionSymbolRisk(shortcutTranslate, state.platform);
+  const warningText =
     res.shortcutWarnings && res.shortcutWarnings.length > 0
       ? res.shortcutWarnings[0]
-      : msg;
+      : optionRisk
+        ? 'Tips macOS: Option+huruf tanpa Cmd/Ctrl bisa mengetik simbol jika diblokir sistem. Disarankan pakai Cmd+Shift+E.'
+        : msg;
+
+  el.settingsSavedMsg.textContent = warningText;
 
   clearTimeout(settingsMsgTimer);
   settingsMsgTimer = setTimeout(() => {
     el.settingsSavedMsg.textContent = '';
-  }, 1800);
+  }, optionRisk || (res.shortcutWarnings && res.shortcutWarnings.length > 0) ? 4500 : 1800);
 }
 
 function renderSettingsLanguageLists() {
@@ -467,7 +472,7 @@ function populateSettingsForm() {
   const s = state.settings;
   el.inpGeminiKey.value = s.geminiApiKey || '';
   el.inpGeminiModel.value = s.geminiModel || 'gemini-flash-lite-latest';
-  setShortcutFieldValue(el.inpShortcutRead, s.shortcutTranslate || 'Alt+Shift+E');
+  setShortcutFieldValue(el.inpShortcutRead, s.shortcutTranslate || 'CommandOrControl+Shift+E');
   setShortcutFieldValue(el.inpShortcutPaste, s.shortcutPasteToChat || 'CommandOrControl+Shift+Enter');
   el.chkLaunchAtLogin.checked = s.launchAtLogin !== false;
   el.chkAutoTranslateOnType.checked = s.autoTranslateOnType !== false;
@@ -758,7 +763,7 @@ function attachEvents() {
     });
   }
 
-  bindShortcutRecorder(el.inpShortcutRead, el.btnResetShortcutRead, 'Alt+Shift+E');
+  bindShortcutRecorder(el.inpShortcutRead, el.btnResetShortcutRead, 'CommandOrControl+Shift+E');
   bindShortcutRecorder(el.inpShortcutPaste, el.btnResetShortcutPaste, 'CommandOrControl+Shift+Enter');
 
   [

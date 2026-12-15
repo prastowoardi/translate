@@ -209,6 +209,28 @@
     return parts.join('+');
   }
 
+  function hasMacOptionSymbolRisk(shortcutStr, platform = 'darwin') {
+    if (platform !== 'darwin') return false;
+    const parsed = parseShortcut(shortcutStr, platform);
+    if (!parsed || !parsed.alt || parsed.meta || parsed.ctrl) return false;
+    const nonTypingKeys = new Set([
+      'Enter',
+      'Space',
+      'Tab',
+      'Escape',
+      'Backspace',
+      'Delete',
+      'Up',
+      'Down',
+      'Left',
+      'Right',
+    ]);
+    if (nonTypingKeys.has(parsed.key) || /^F([1-9]|1[0-2])$/.test(parsed.key)) {
+      return false;
+    }
+    return true;
+  }
+
   return {
     parseShortcut,
     normalizeShortcut,
@@ -216,5 +238,6 @@
     eventToShortcut,
     matchesShortcutEvent,
     formatShortcutForDisplay,
+    hasMacOptionSymbolRisk,
   };
 });

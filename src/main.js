@@ -7,6 +7,7 @@ const {
   clipboard,
   ipcMain,
   nativeImage,
+  powerMonitor,
   screen,
   shell,
   systemPreferences,
@@ -173,6 +174,11 @@ function createMainWindow() {
     },
   });
 
+  if (isMac) {
+    mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
+    mainWindow.setAlwaysOnTop(true, 'pop-up-menu');
+  }
+
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 
   mainWindow.webContents.on('preload-error', (_event, preloadPath, err) => {
@@ -304,7 +310,7 @@ function startMacHelperDaemon() {
   }
 }
 
-function runMacHelperViaDaemon(cmd, arg = '') {
+function runMacHelperViaDaemon(cmd, arg = '', timeoutMs = 2500) {
   if (!macHelperProc || !macHelperReady || !macHelperProc.stdin.writable) {
     return Promise.resolve(null);
   }
@@ -316,7 +322,7 @@ function runMacHelperViaDaemon(cmd, arg = '') {
         resetMacHelperState(`timeout on ${cmd}`);
         resolve(null);
       }
-    }, 2500);
+    }, timeoutMs);
 
     macHelperPending.set(id, { resolve, timer });
     try {
@@ -330,8 +336,8 @@ function runMacHelperViaDaemon(cmd, arg = '') {
   });
 }
 
-async function runMacHelper(cmd, arg = '') {
-  const daemonOut = await runMacHelperViaDaemon(cmd, arg);
+async function runMacHelper(cmd, arg = '', timeoutMs = 2500) {
+  const daemonOut = await runMacHelperViaDaemon(cmd, arg, timeoutMs);
   if (daemonOut !== null) return daemonOut;
 
   // Ensure daemon is warming up for future calls
@@ -339,7 +345,7 @@ async function runMacHelper(cmd, arg = '') {
 
   const args = arg !== '' ? [cmd, String(arg)] : [cmd];
   return new Promise((resolve) => {
-    execFile(MAC_PYTHON_BIN, [MAC_SELECTION_SCRIPT, ...args], { timeout: 2500 }, (err, stdout) => {
+    execFile(MAC_PYTHON_BIN, [MAC_SELECTION_SCRIPT, ...args], { timeout: timeoutMs }, (err, stdout) => {
       if (err) {
         resolve('');
         return;
@@ -522,7 +528,7 @@ async function openPopup({ mode = 'read', captureSelection = false, autoTranslat
     if (isMac && (!mainWindow.isVisible() || !mainWindow.isFocused() || shouldCaptureMacAx)) {
       try {
         if (shouldCaptureMacAx) {
-          const prepRaw = await runMacHelper('prep');
+          const prepRaw = await runMacHelper('prep', '', 1000);
           const nlIdx = prepRaw.indexOf('\n');
           const pidLine = nlIdx === -1 ? prepRaw : prepRaw.slice(0, nlIdx);
           const frontPid = parseInt(pidLine.trim(), 10);
@@ -531,7 +537,7 @@ async function openPopup({ mode = 'read', captureSelection = false, autoTranslat
           }
           preCapturedAx = nlIdx === -1 ? '' : prepRaw.slice(nlIdx + 1);
         } else {
-          const frontPid = parseInt((await runMacHelper('frontmost')).trim(), 10);
+          const frontPid = parseInt((await runMacHelper('frontmost', '', 1000)).trim(), 10);
           if (frontPid > 0 && frontPid !== process.pid) {
             lastExternalPid = frontPid;
           }
@@ -983,6 +989,16 @@ app.whenReady().then(() => {
     console.log('macOS Accessibility trusted:', systemPreferences.isTrustedAccessibilityClient(false));
     startMacHelperDaemon();
   }
+
+  powerMonitor.on('resume', () => {
+    const resumeErrors = registerShortcuts(store.getSettings());
+    if (resumeErrors.length > 0) {
+      console.error('Shortcut re-registration warnings on resume:', resumeErrors);
+    }
+    if (isMac && !macHelperProc) {
+      startMacHelperDaemon();
+    }
+  });
 
   const shouldReopen = process.argv.includes(RELAUNCH_OPEN_FLAG) || consumeReopenMarker();
   if (shouldReopen && mainWindow) {

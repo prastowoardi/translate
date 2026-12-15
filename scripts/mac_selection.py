@@ -206,7 +206,7 @@ def trigger_menu_copy():
         cf.CFRelease(ax_app)
 
 
-def wait_for_modifiers_release(timeout=0.35):
+def wait_for_modifiers_release(timeout=0.45):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         flags = cg.CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState)
@@ -217,7 +217,7 @@ def wait_for_modifiers_release(timeout=0.35):
 
 
 def send_cmd_key(keycode, wait_modifiers=True):
-    clean = wait_for_modifiers_release(0.35) if wait_modifiers else (
+    clean = wait_for_modifiers_release(0.45) if wait_modifiers else (
         (cg.CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & MODIFIER_MASK) == 0
     )
     source = cg.CGEventSourceCreate(kCGEventSourceStatePrivate)
@@ -322,7 +322,7 @@ def handle_command(mode, arg=''):
         ax_text = read_ax_selected_text()
         return f'{pid}\n{ax_text}'
     if mode == 'copy':
-        wait_for_modifiers_release(0.35)
+        wait_for_modifiers_release(0.45)
         if trigger_menu_copy():
             return 'menu'
         send_cmd_key(KEY_C, wait_modifiers=False)
@@ -334,7 +334,7 @@ def handle_command(mode, arg=''):
         target_pid = int(arg) if arg and str(arg).isdigit() else 0
         if target_pid > 0:
             activate_pid(target_pid)
-            time.sleep(0.06)
+            time.sleep(0.12)
         send_cmd_key(KEY_V, wait_modifiers=True)
         return ''
     return ''
