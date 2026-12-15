@@ -19,6 +19,7 @@ const { createStore } = require('./services/store');
 const { normalizeShortcut } = require('./services/shortcuts');
 const { EXTRA_LANGUAGE_CATALOG } = require('./services/languages');
 const { translateText } = require('./services/translator');
+const { parseWinProbeOutput, createWinFocusTracker } = require('./services/winFocusGuard');
 
 const isMac = process.platform === 'darwin';
 const isWin = process.platform === 'win32';
@@ -39,6 +40,8 @@ let hoverHideTimer = null;
 let lastBlurHideAt = 0;
 let lastPopupOpenAt = 0;
 let focusGuardTimer = null;
+let isProbingWinFocus = false;
+const winFocusTracker = createWinFocusTracker();
 let clipboardWatcher = null;
 let lastObservedClipboard = '';
 let ignoreNextClipboardChange = false;
@@ -189,34 +192,10 @@ function createMainWindow() {
     console.error('Renderer gone:', details);
   });
 
-  function hideOnOutsideFocusLoss() {
-    if (Date.now() - lastPopupOpenAt < 500) return;
-    if (!isPinned && mainWindow && mainWindow.isVisible() && !mainWindow.isFocused()) {
-      lastBlurHideAt = Date.now();
-      mainWindow.hide();
-    }
-  }
-
-  function stopFocusGuard() {
-    if (focusGuardTimer) {
-      clearInterval(focusGuardTimer);
-      focusGuardTimer = null;
-    }
-  }
-
-  function startFocusGuard() {
-    stopFocusGuard();
-    focusGuardTimer = setInterval(() => {
-      if (!mainWindow || !mainWindow.isVisible()) {
-        stopFocusGuard();
-        return;
-      }
-      if (Date.now() - lastPopupOpenAt < 500) return;
-      hideOnOutsideFocusLoss();
-    }, 120);
-  }
-
-  mainWindow.on('show', startFocusGuard);
+  mainWindow.on('show', () => {
+    winFocusTracker.reset();
+    startFocusGuard();
+  });
   mainWindow.on('hide', stopFocusGuard);
 
   mainWindow.on('blur', () => {
@@ -232,116 +211,240 @@ function createMainWindow() {
   });
 }
 
-const MAC_SELECTION_SCRIPT = path.join(__dirname, '..', 'scripts', 'mac_selection.py');
-const MAC_PYTHON_BIN = isMac && fs.existsSync('/usr/bin/python3') ? '/usr/bin/python3' : 'python3';
-
-let macHelperProc = null;
-let macHelperReady = false;
-let macHelperSeq = 0;
-let macHelperStdoutBuf = '';
-const macHelperPending = new Map();
-
-function resetMacHelperState(reason = '') {
-  macHelperReady = false;
-  macHelperStdoutBuf = '';
-  for (const [, entry] of macHelperPending) {
-    clearTimeout(entry.timer);
-    entry.resolve(null);
-  }
-  macHelperPending.clear();
-  if (macHelperProc) {
-    try {
-      macHelperProc.kill();
-    } catch {
-      // Ignore kill errors
-    }
-    macHelperProc = null;
-  }
-  if (reason) {
-    console.warn(`[mac-helper] reset: ${reason}`);
-  }
-}
-
-function startMacHelperDaemon() {
-  if (!isMac || macHelperProc || app.isQuitting) return;
+function getMainWindowHwnd() {
+  if (!isWin || !mainWindow || mainWindow.isDestroyed()) return 0;
   try {
-    const proc = spawn(MAC_PYTHON_BIN, [MAC_SELECTION_SCRIPT, '--daemon'], {
-      stdio: ['pipe', 'pipe', 'ignore'],
-    });
-    macHelperProc = proc;
-    macHelperReady = false;
-    macHelperStdoutBuf = '';
-
-    proc.stdout.setEncoding('utf8');
-    proc.stdout.on('data', (chunk) => {
-      macHelperStdoutBuf += chunk;
-      let nlIdx;
-      while ((nlIdx = macHelperStdoutBuf.indexOf('\n')) !== -1) {
-        const line = macHelperStdoutBuf.slice(0, nlIdx).trim();
-        macHelperStdoutBuf = macHelperStdoutBuf.slice(nlIdx + 1);
-        if (!line) continue;
-        let msg;
-        try {
-          msg = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        if (msg.ready) {
-          macHelperReady = true;
-          continue;
-        }
-        if (msg.id !== undefined && macHelperPending.has(msg.id)) {
-          const entry = macHelperPending.get(msg.id);
-          macHelperPending.delete(msg.id);
-          clearTimeout(entry.timer);
-          entry.resolve(typeof msg.out === 'string' ? msg.out : '');
-        }
-      }
-    });
-
-    proc.on('error', () => {
-      if (macHelperProc === proc) resetMacHelperState();
-    });
-    proc.on('exit', () => {
-      if (macHelperProc === proc) resetMacHelperState();
-    });
+    const buf = mainWindow.getNativeWindowHandle();
+    if (buf.length >= 8) return Number(buf.readBigInt64LE(0));
+    if (buf.length >= 4) return buf.readInt32LE(0);
   } catch {
-    macHelperProc = null;
+    // Ignore native handle read errors
+  }
+  return 0;
+}
+
+function hideMainWindowFromFocusLoss() {
+  if (!isPinned && mainWindow && mainWindow.isVisible()) {
+    lastBlurHideAt = Date.now();
+    mainWindow.hide();
   }
 }
 
-function runMacHelperViaDaemon(cmd, arg = '', timeoutMs = 2500) {
-  if (!macHelperProc || !macHelperReady || !macHelperProc.stdin.writable) {
-    return Promise.resolve(null);
+function hideOnOutsideFocusLoss() {
+  if (Date.now() - lastPopupOpenAt < 500) return;
+  if (mainWindow && mainWindow.webContents && mainWindow.webContents.isDevToolsFocused()) return;
+  if (!isPinned && mainWindow && mainWindow.isVisible() && !mainWindow.isFocused()) {
+    hideMainWindowFromFocusLoss();
   }
-  const id = ++macHelperSeq;
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      if (macHelperPending.has(id)) {
-        macHelperPending.delete(id);
-        resetMacHelperState(`timeout on ${cmd}`);
+}
+
+function stopFocusGuard() {
+  if (focusGuardTimer) {
+    clearInterval(focusGuardTimer);
+    focusGuardTimer = null;
+  }
+  isProbingWinFocus = false;
+}
+
+async function pollWindowsFocusAndOutsideClick() {
+  if (!isWin || isProbingWinFocus || !mainWindow || !mainWindow.isVisible() || isPinned) return;
+  if (mainWindow.webContents && mainWindow.webContents.isDevToolsFocused()) return;
+
+  const winHwnd = getMainWindowHwnd();
+  if (!winHwnd) return;
+
+  const openedAt = lastPopupOpenAt;
+  isProbingWinFocus = true;
+  try {
+    const raw = await winHelperDaemon.request('probe', String(winHwnd), 350);
+    if (!raw || openedAt !== lastPopupOpenAt || !mainWindow || !mainWindow.isVisible() || isPinned) {
+      return;
+    }
+
+    const probe = parseWinProbeOutput(raw);
+    const verdict = winFocusTracker.evaluate({
+      probe,
+      winHwnd,
+      ownPid: process.pid,
+      elapsedMs: Date.now() - openedAt,
+    });
+    if (verdict.shouldHide) {
+      hideMainWindowFromFocusLoss();
+    }
+  } finally {
+    isProbingWinFocus = false;
+  }
+}
+
+function startFocusGuard() {
+  stopFocusGuard();
+  const intervalMs = isWin ? 60 : 120;
+  focusGuardTimer = setInterval(() => {
+    if (!mainWindow || !mainWindow.isVisible()) {
+      stopFocusGuard();
+      return;
+    }
+    hideOnOutsideFocusLoss();
+    if (isWin && mainWindow && mainWindow.isVisible() && !isPinned) {
+      pollWindowsFocusAndOutsideClick();
+    }
+  }, intervalMs);
+}
+
+function createJsonLineDaemon({ name, enabled, getSpawnSpec }) {
+  let proc = null;
+  let ready = false;
+  let seq = 0;
+  let stdoutBuf = '';
+  const pending = new Map();
+
+  function reset(reason = '') {
+    ready = false;
+    stdoutBuf = '';
+    for (const [, entry] of pending) {
+      clearTimeout(entry.timer);
+      entry.resolve(null);
+    }
+    pending.clear();
+    if (proc) {
+      try {
+        proc.kill();
+      } catch {
+        // Ignore kill errors
+      }
+      proc = null;
+    }
+    if (reason) {
+      console.warn(`[${name}] reset: ${reason}`);
+    }
+  }
+
+  function start() {
+    if (!enabled || proc || app.isQuitting) return;
+    const spec = getSpawnSpec();
+    if (!spec) return;
+    try {
+      const child = spawn(spec.command, spec.args, {
+        stdio: ['pipe', 'pipe', 'ignore'],
+        ...spec.options,
+      });
+      proc = child;
+      ready = false;
+      stdoutBuf = '';
+
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk) => {
+        stdoutBuf += chunk;
+        let nlIdx;
+        while ((nlIdx = stdoutBuf.indexOf('\n')) !== -1) {
+          const line = stdoutBuf.slice(0, nlIdx).trim();
+          stdoutBuf = stdoutBuf.slice(nlIdx + 1);
+          if (!line) continue;
+          let msg;
+          try {
+            msg = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (msg.ready) {
+            ready = true;
+            continue;
+          }
+          if (msg.id !== undefined && pending.has(msg.id)) {
+            const entry = pending.get(msg.id);
+            pending.delete(msg.id);
+            clearTimeout(entry.timer);
+            entry.resolve(typeof msg.out === 'string' ? msg.out : '');
+          }
+        }
+      });
+
+      child.on('error', () => {
+        if (proc === child) reset();
+      });
+      child.on('exit', () => {
+        if (proc === child) reset();
+      });
+    } catch {
+      proc = null;
+    }
+  }
+
+  function request(cmd, arg = '', timeoutMs = 2500) {
+    if (!proc || !ready || !proc.stdin.writable) {
+      return Promise.resolve(null);
+    }
+    const id = ++seq;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (pending.has(id)) {
+          pending.delete(id);
+          reset(`timeout on ${cmd}`);
+          resolve(null);
+        }
+      }, timeoutMs);
+
+      pending.set(id, { resolve, timer });
+      try {
+        proc.stdin.write(`${JSON.stringify({ id, cmd, arg })}\n`);
+      } catch {
+        clearTimeout(timer);
+        pending.delete(id);
+        reset(`write failed on ${cmd}`);
         resolve(null);
       }
-    }, timeoutMs);
+    });
+  }
 
-    macHelperPending.set(id, { resolve, timer });
-    try {
-      macHelperProc.stdin.write(`${JSON.stringify({ id, cmd, arg })}\n`);
-    } catch {
-      clearTimeout(timer);
-      macHelperPending.delete(id);
-      resetMacHelperState(`write failed on ${cmd}`);
-      resolve(null);
-    }
-  });
+  function isRunning() {
+    return Boolean(proc);
+  }
+
+  return {
+    start,
+    reset,
+    request,
+    isRunning,
+  };
 }
 
+const MAC_SELECTION_SCRIPT = path.join(__dirname, '..', 'scripts', 'mac_selection.py');
+const MAC_PYTHON_BIN = isMac && fs.existsSync('/usr/bin/python3') ? '/usr/bin/python3' : 'python3';
+const WIN_HELPER_SCRIPT = path.join(__dirname, '..', 'scripts', 'win_helper.ps1');
+
+const macHelperDaemon = createJsonLineDaemon({
+  name: 'mac-helper',
+  enabled: isMac,
+  getSpawnSpec: () => ({
+    command: MAC_PYTHON_BIN,
+    args: [MAC_SELECTION_SCRIPT, '--daemon'],
+  }),
+});
+
+const winHelperDaemon = createJsonLineDaemon({
+  name: 'win-helper',
+  enabled: isWin,
+  getSpawnSpec: () => {
+    try {
+      const script = fs.readFileSync(WIN_HELPER_SCRIPT, 'utf8');
+      const encoded = Buffer.from(script, 'utf16le').toString('base64');
+      return {
+        command: 'powershell',
+        args: ['-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+        options: { windowsHide: true },
+      };
+    } catch {
+      return null;
+    }
+  },
+});
+
 async function runMacHelper(cmd, arg = '', timeoutMs = 2500) {
-  const daemonOut = await runMacHelperViaDaemon(cmd, arg, timeoutMs);
+  const daemonOut = await macHelperDaemon.request(cmd, arg, timeoutMs);
   if (daemonOut !== null) return daemonOut;
 
   // Ensure daemon is warming up for future calls
-  if (!macHelperProc) startMacHelperDaemon();
+  macHelperDaemon.start();
 
   const args = arg !== '' ? [cmd, String(arg)] : [cmd];
   return new Promise((resolve) => {
@@ -355,7 +458,28 @@ async function runMacHelper(cmd, arg = '', timeoutMs = 2500) {
   });
 }
 
-function runWinSendKeys(keys) {
+function focusWindowsPopup() {
+  if (!isWin) return;
+  const winHwnd = getMainWindowHwnd();
+  if (!winHwnd) return;
+  winHelperDaemon.start();
+  winHelperDaemon.request('focus', String(winHwnd), 400).then((res) => {
+    if (res === '1') {
+      winFocusTracker.evaluate({
+        probe: { fgHwnd: winHwnd, fgPid: process.pid, isDown: false, tapped: false, outside: false, pointPid: process.pid },
+        winHwnd,
+        ownPid: process.pid,
+        elapsedMs: 0,
+      });
+    }
+  });
+}
+
+async function runWinSendKeys(keys) {
+  const daemonOut = await winHelperDaemon.request('sendkeys', keys, 4000);
+  if (daemonOut !== null) return daemonOut === '1';
+
+  winHelperDaemon.start();
   const psScript = [
     'try {',
     "  Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class WinKeys { [DllImport(\"user32.dll\")] public static extern short GetAsyncKeyState(int vKey); }'",
@@ -566,6 +690,7 @@ async function openPopup({ mode = 'read', captureSelection = false, autoTranslat
     }
 
     lastPopupOpenAt = Date.now();
+    winFocusTracker.reset();
     positionWindowNearTrayOrCursor(mainWindow, fromTray);
     if (isMac) {
       app.focus({ steal: true });
@@ -573,12 +698,23 @@ async function openPopup({ mode = 'read', captureSelection = false, autoTranslat
     mainWindow.show();
     if (isWin) {
       mainWindow.moveTop();
+      focusWindowsPopup();
     }
     mainWindow.focus();
+    startFocusGuard();
     setTimeout(() => {
-      if (mainWindow && mainWindow.isVisible() && !mainWindow.isFocused() && Date.now() - lastPopupOpenAt < 400) {
-        if (isMac) app.focus({ steal: true });
-        mainWindow.focus();
+      if (mainWindow && mainWindow.isVisible() && Date.now() - lastPopupOpenAt < 400) {
+        if (isMac && !mainWindow.isFocused()) {
+          app.focus({ steal: true });
+          mainWindow.focus();
+        } else if (isWin) {
+          if (!winFocusTracker.hasSawOsFocus()) {
+            focusWindowsPopup();
+          }
+          if (!mainWindow.isFocused()) {
+            mainWindow.focus();
+          }
+        }
       }
     }, 120);
 
@@ -637,11 +773,9 @@ function cleanupAppResources() {
     activeTranslateController.abort();
     activeTranslateController = null;
   }
-  resetMacHelperState();
-  if (focusGuardTimer) {
-    clearInterval(focusGuardTimer);
-    focusGuardTimer = null;
-  }
+  macHelperDaemon.reset();
+  winHelperDaemon.reset();
+  stopFocusGuard();
   if (clipboardWatcher) {
     clearInterval(clipboardWatcher);
     clipboardWatcher = null;
@@ -987,7 +1121,9 @@ app.whenReady().then(() => {
   applyLoginItemSetting(settings.launchAtLogin);
   if (isMac) {
     console.log('macOS Accessibility trusted:', systemPreferences.isTrustedAccessibilityClient(false));
-    startMacHelperDaemon();
+    macHelperDaemon.start();
+  } else if (isWin) {
+    winHelperDaemon.start();
   }
 
   powerMonitor.on('resume', () => {
@@ -995,8 +1131,10 @@ app.whenReady().then(() => {
     if (resumeErrors.length > 0) {
       console.error('Shortcut re-registration warnings on resume:', resumeErrors);
     }
-    if (isMac && !macHelperProc) {
-      startMacHelperDaemon();
+    if (isMac && !macHelperDaemon.isRunning()) {
+      macHelperDaemon.start();
+    } else if (isWin && !winHelperDaemon.isRunning()) {
+      winHelperDaemon.start();
     }
   });
 
