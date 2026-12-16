@@ -13,20 +13,26 @@ const {
   systemPreferences,
 } = require('electron');
 const fs = require('fs');
+const net = require('net');
+const os = require('os');
 const path = require('path');
 const { execFile, spawn } = require('child_process');
 const { createStore } = require('./services/store');
 const { normalizeShortcut } = require('./services/shortcuts');
+const { syncGnomeCustomShortcut } = require('./services/linuxShortcut');
 const { EXTRA_LANGUAGE_CATALOG } = require('./services/languages');
 const { translateText } = require('./services/translator');
 const { parseWinProbeOutput, createWinFocusTracker } = require('./services/winFocusGuard');
 
 const isMac = process.platform === 'darwin';
 const isWin = process.platform === 'win32';
+const isLinux = process.platform === 'linux';
 
 const RELAUNCH_OPEN_FLAG = '--relaunch-open';
+const LINUX_TRIGGER_FLAG = '--trigger-translate';
 const REOPEN_MARKER_FILE = '.reopen-popup';
 const MAC_LAUNCHD_LABEL = 'com.translate.app';
+const LINUX_TRIGGER_SCRIPT = path.join(__dirname, '..', 'scripts', 'trigger-linux.sh');
 
 const DEFAULT_SETTINGS_FALLBACK = {
   openOnTrayHover: true,
@@ -48,6 +54,8 @@ let ignoreNextClipboardChange = false;
 let lastExternalPid = 0;
 let isOpeningPopup = false;
 let isRestarting = false;
+let popupSawFocus = false;
+let linuxTriggerServer = null;
 let activeTranslateController = null;
 
 // Prevent multiple instances
@@ -55,8 +63,9 @@ const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
-    openPopup({ mode: 'read', autoTranslate: false });
+  app.on('second-instance', (_event, commandLine = []) => {
+    const isTrigger = Array.isArray(commandLine) && commandLine.includes(LINUX_TRIGGER_FLAG);
+    openPopup({ mode: 'read', captureSelection: isTrigger, autoTranslate: isTrigger });
   });
 }
 
@@ -196,6 +205,9 @@ function createMainWindow() {
     winFocusTracker.reset();
     startFocusGuard();
   });
+  mainWindow.on('focus', () => {
+    popupSawFocus = true;
+  });
   mainWindow.on('hide', stopFocusGuard);
 
   mainWindow.on('blur', () => {
@@ -232,6 +244,7 @@ function hideMainWindowFromFocusLoss() {
 
 function hideOnOutsideFocusLoss() {
   if (Date.now() - lastPopupOpenAt < 500) return;
+  if (isLinux && !popupSawFocus) return;
   if (mainWindow && mainWindow.webContents && mainWindow.webContents.isDevToolsFocused()) return;
   if (!isPinned && mainWindow && mainWindow.isVisible() && !mainWindow.isFocused()) {
     hideMainWindowFromFocusLoss();
@@ -611,6 +624,12 @@ async function captureSelectedText({ preCapturedAx = null } = {}) {
     }
   }
 
+  if (isLinux) {
+    const primarySelection = (clipboard.readText('selection') || '').trim();
+    console.log(`[capture] linuxPrimaryLen=${primarySelection.length}`);
+    return { text: primarySelection, warning: '' };
+  }
+
   const formats = clipboard.availableFormats();
   const hasNonText = formats.some((f) => !f.startsWith('text/'));
   const prevText = clipboard.readText();
@@ -690,6 +709,7 @@ async function openPopup({ mode = 'read', captureSelection = false, autoTranslat
     }
 
     lastPopupOpenAt = Date.now();
+    popupSawFocus = false;
     winFocusTracker.reset();
     positionWindowNearTrayOrCursor(mainWindow, fromTray);
     if (isMac) {
@@ -699,6 +719,8 @@ async function openPopup({ mode = 'read', captureSelection = false, autoTranslat
     if (isWin) {
       mainWindow.moveTop();
       focusWindowsPopup();
+    } else if (isLinux) {
+      mainWindow.moveTop();
     }
     mainWindow.focus();
     startFocusGuard();
@@ -768,6 +790,74 @@ function buildTrayMenu() {
   return menu;
 }
 
+function getLinuxTriggerSocketPath() {
+  return path.join(process.env.XDG_RUNTIME_DIR || os.tmpdir(), 'com.translate.app.sock');
+}
+
+function startLinuxTriggerServer() {
+  if (!isLinux || linuxTriggerServer) return;
+  const sockPath = getLinuxTriggerSocketPath();
+  try {
+    if (fs.existsSync(sockPath)) {
+      fs.unlinkSync(sockPath);
+    }
+  } catch {
+    // Ignore stale socket unlink error
+  }
+
+  const server = net.createServer((conn) => {
+    let buf = '';
+    conn.setEncoding('utf8');
+    conn.on('data', (chunk) => {
+      buf += chunk;
+      if (buf.includes('\n')) {
+        const cmd = buf.trim();
+        buf = '';
+        if (cmd === 'open') {
+          openPopup({ mode: 'read', captureSelection: false, autoTranslate: false });
+        } else {
+          openPopup({ mode: 'read', captureSelection: true, autoTranslate: true });
+        }
+        conn.end('ok\n');
+      }
+    });
+  });
+
+  server.on('error', (err) => {
+    console.warn('[linux-trigger] socket error:', err.message);
+  });
+
+  server.listen(sockPath, () => {
+    try {
+      fs.chmodSync(sockPath, 0o600);
+    } catch {
+      // Ignore chmod error
+    }
+  });
+  linuxTriggerServer = server;
+}
+
+function stopLinuxTriggerServer() {
+  if (linuxTriggerServer) {
+    try {
+      linuxTriggerServer.close();
+    } catch {
+      // Ignore close error
+    }
+    linuxTriggerServer = null;
+  }
+  if (isLinux) {
+    try {
+      const sockPath = getLinuxTriggerSocketPath();
+      if (fs.existsSync(sockPath)) {
+        fs.unlinkSync(sockPath);
+      }
+    } catch {
+      // Ignore socket unlink error
+    }
+  }
+}
+
 function cleanupAppResources() {
   if (activeTranslateController) {
     activeTranslateController.abort();
@@ -775,6 +865,7 @@ function cleanupAppResources() {
   }
   macHelperDaemon.reset();
   winHelperDaemon.reset();
+  stopLinuxTriggerServer();
   stopFocusGuard();
   if (clipboardWatcher) {
     clearInterval(clipboardWatcher);
@@ -799,6 +890,49 @@ function consumeReopenMarker() {
   return false;
 }
 
+function writeReopenMarker() {
+  try {
+    fs.writeFileSync(path.join(app.getPath('userData'), REOPEN_MARKER_FILE), '1', 'utf8');
+  } catch {
+    // Ignore marker write error
+  }
+}
+
+function relaunchOnLinux(args) {
+  // Wait for the current process to exit so SingletonLock is released before the new instance checks it.
+  const waitScript = 'i=0; while kill -0 "$1" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 0.05; i=$((i+1)); done; shift; exec "$@"';
+  const scriptArgs = ['-c', waitScript, '_', String(process.pid), process.execPath, ...args];
+
+  // Use systemd-run so the relaunched process escapes systemd KillMode=control-group
+  // used by GNOME .desktop launchers and systemd user units.
+  const unitArgs = [
+    '--user',
+    '--collect',
+    '--quiet',
+    `--property=WorkingDirectory=${process.cwd()}`,
+    '--property=KillMode=process',
+    '--',
+    '/bin/sh',
+    ...scriptArgs,
+  ];
+
+  execFile('systemd-run', unitArgs, { timeout: 2500 }, (err) => {
+    if (err) {
+      try {
+        const child = spawn('/bin/sh', scriptArgs, {
+          cwd: process.cwd(),
+          detached: true,
+          stdio: 'ignore',
+        });
+        child.unref();
+      } catch {
+        app.relaunch({ args });
+      }
+    }
+    app.quit();
+  });
+}
+
 function restartApp({ reopenPopup = false } = {}) {
   if (isRestarting) return false;
   isRestarting = true;
@@ -806,11 +940,7 @@ function restartApp({ reopenPopup = false } = {}) {
   const isMacLaunchAgent = isMac && process.env.XPC_SERVICE_NAME === MAC_LAUNCHD_LABEL;
   if (isMacLaunchAgent) {
     if (reopenPopup) {
-      try {
-        fs.writeFileSync(path.join(app.getPath('userData'), REOPEN_MARKER_FILE), '1', 'utf8');
-      } catch {
-        // Ignore marker write error
-      }
+      writeReopenMarker();
     }
     app.isQuitting = true;
     app.releaseSingleInstanceLock();
@@ -828,6 +958,17 @@ function restartApp({ reopenPopup = false } = {}) {
 
   const baseArgs = process.argv.slice(1).filter((arg) => arg !== RELAUNCH_OPEN_FLAG);
   const args = reopenPopup ? [...baseArgs, RELAUNCH_OPEN_FLAG] : baseArgs;
+
+  if (isLinux) {
+    if (reopenPopup) {
+      writeReopenMarker();
+    }
+    app.isQuitting = true;
+    app.releaseSingleInstanceLock();
+    cleanupAppResources();
+    relaunchOnLinux(args);
+    return true;
+  }
 
   app.isQuitting = true;
   app.releaseSingleInstanceLock();
@@ -858,6 +999,17 @@ function registerShortcuts(settings) {
 
   if (settings.shortcutTranslate) {
     const accel = normalizeShortcut(settings.shortcutTranslate, process.platform) || settings.shortcutTranslate;
+    if (isLinux) {
+      const gnomeResult = syncGnomeCustomShortcut({
+        shortcutStr: accel,
+        triggerScriptPath: LINUX_TRIGGER_SCRIPT,
+      });
+      if (gnomeResult.synced) {
+        console.log(`[shortcut] synced GNOME custom keybinding=${gnomeResult.binding}`);
+        return errors;
+      }
+      console.warn(`[shortcut] GNOME sync skipped (${gnomeResult.error}), falling back to globalShortcut`);
+    }
     const ok = globalShortcut.register(accel, () => {
       console.log(`[shortcut] triggered accel=${accel} isOpeningPopup=${isOpeningPopup}`);
       openPopup({ mode: 'read', captureSelection: true, autoTranslate: true });
@@ -1124,6 +1276,8 @@ app.whenReady().then(() => {
     macHelperDaemon.start();
   } else if (isWin) {
     winHelperDaemon.start();
+  } else if (isLinux) {
+    startLinuxTriggerServer();
   }
 
   powerMonitor.on('resume', () => {
@@ -1138,9 +1292,16 @@ app.whenReady().then(() => {
     }
   });
 
+  const shouldTrigger = process.argv.includes(LINUX_TRIGGER_FLAG);
   const shouldReopen = process.argv.includes(RELAUNCH_OPEN_FLAG) || consumeReopenMarker();
-  if (shouldReopen && mainWindow) {
-    const showAfterRestart = () => openPopup({ mode: 'read', autoTranslate: false, fromTray: true });
+  if ((shouldTrigger || shouldReopen) && mainWindow) {
+    const showAfterRestart = () =>
+      openPopup({
+        mode: 'read',
+        captureSelection: shouldTrigger,
+        autoTranslate: shouldTrigger,
+        fromTray: !shouldTrigger,
+      });
     if (mainWindow.webContents.isLoading()) {
       mainWindow.webContents.once('did-finish-load', showAfterRestart);
     } else {
