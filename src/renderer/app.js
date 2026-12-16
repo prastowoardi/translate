@@ -646,18 +646,75 @@ function attachEvents() {
     }
   };
 
-  const pasteResultToChat = async () => {
-    if (!state.lastTranslation) {
-      const text = el.sourceInput.value.trim();
-      if (!text) return;
-      clearTimeout(typeTranslateTimer);
-      await runTranslation({ saveHistory: true });
+  let isPastingToChat = false;
+
+  const waitForModifiersRelease = (triggerEvent, timeoutMs = 1200) => {
+    const startedAt = Date.now();
+    if (!triggerEvent || state.platform !== 'linux') {
+      return Promise.resolve({ reason: 'none', waitedMs: 0 });
     }
-    if (!state.lastTranslation) return;
-    await persistLiveHistoryIfNeeded();
-    const res = await window.translateApi.pasteText(state.lastTranslation);
-    if (res && res.warning) {
-      showError(res.warning, false);
+    const hasMod = triggerEvent.ctrlKey || triggerEvent.shiftKey || triggerEvent.altKey || triggerEvent.metaKey;
+    if (!hasMod) {
+      return Promise.resolve({ reason: 'no-mod', waitedMs: 0 });
+    }
+
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (reason) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        window.removeEventListener('keyup', onKeyUp, true);
+        window.removeEventListener('blur', onBlur);
+        resolve({ reason, waitedMs: Date.now() - startedAt });
+      };
+      const onBlur = () => finish('blur');
+      const onKeyUp = (ev) => {
+        const altHeld = ev.altKey && ev.key !== 'Alt';
+        const ctrlHeld = ev.ctrlKey && ev.key !== 'Control';
+        const shiftHeld = ev.shiftKey && ev.key !== 'Shift';
+        const metaHeld = ev.metaKey && ev.key !== 'Meta';
+        if (altHeld || ctrlHeld || shiftHeld || metaHeld) {
+          ev.preventDefault();
+          return;
+        }
+        ev.preventDefault();
+        finish('keyup');
+      };
+      const timer = setTimeout(() => finish('timeout'), timeoutMs);
+      window.addEventListener('keyup', onKeyUp, true);
+      window.addEventListener('blur', onBlur);
+    });
+  };
+
+  const pasteResultToChat = async (triggerEvent = null) => {
+    if (isPastingToChat) return;
+    isPastingToChat = true;
+    // Register modifier keyup listener synchronously before any await so fast releases aren't missed
+    const modReleasePromise = waitForModifiersRelease(triggerEvent, 1200);
+    const origBtnText = el.btnPasteChat ? el.btnPasteChat.textContent : '';
+    if (el.btnPasteChat && triggerEvent && state.platform === 'linux') {
+      el.btnPasteChat.textContent = 'Menempel...';
+    }
+    try {
+      if (!state.lastTranslation) {
+        const text = el.sourceInput.value.trim();
+        if (!text) return;
+        clearTimeout(typeTranslateTimer);
+        await runTranslation({ saveHistory: true });
+      }
+      if (!state.lastTranslation) return;
+      await persistLiveHistoryIfNeeded();
+      const modInfo = await modReleasePromise;
+      const res = await window.translateApi.pasteText(state.lastTranslation, modInfo);
+      if (res && res.warning) {
+        showError(res.warning, false);
+      }
+    } finally {
+      if (el.btnPasteChat && origBtnText) {
+        el.btnPasteChat.textContent = origBtnText;
+      }
+      isPastingToChat = false;
     }
   };
 
@@ -804,7 +861,7 @@ function attachEvents() {
       const pasteAccel = state.settings?.shortcutPasteToChat || 'CommandOrControl+Shift+Enter';
       if (matchesShortcut(e, pasteAccel)) {
         e.preventDefault();
-        pasteResultToChat();
+        pasteResultToChat(e);
       }
     }
   });

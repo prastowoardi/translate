@@ -34,7 +34,7 @@ if [ ! -x "$ELECTRON_BIN" ]; then
   exit 1
 fi
 
-chmod +x "$START_SCRIPT" "$APP_DIR/scripts/trigger-linux.sh" "$APP_DIR/scripts/uninstall-linux-service.sh" 2>/dev/null || true
+chmod +x "$START_SCRIPT" "$APP_DIR/scripts/trigger-linux.sh" "$APP_DIR/scripts/uninstall-linux-service.sh" "$APP_DIR/scripts/linux_paste.py" 2>/dev/null || true
 
 mkdir -p "$APPS_DIR" "$AUTOSTART_DIR" "$ICON_DIR" "$STATE_DIR"
 

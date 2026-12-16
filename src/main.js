@@ -20,6 +20,7 @@ const { execFile, spawn } = require('child_process');
 const { createStore } = require('./services/store');
 const { normalizeShortcut } = require('./services/shortcuts');
 const { syncGnomeCustomShortcut } = require('./services/linuxShortcut');
+const { pasteOnLinux } = require('./services/linuxPaste');
 const { EXTRA_LANGUAGE_CATALOG } = require('./services/languages');
 const { translateText } = require('./services/translator');
 const { parseWinProbeOutput, createWinFocusTracker } = require('./services/winFocusGuard');
@@ -33,6 +34,7 @@ const LINUX_TRIGGER_FLAG = '--trigger-translate';
 const REOPEN_MARKER_FILE = '.reopen-popup';
 const MAC_LAUNCHD_LABEL = 'com.translate.app';
 const LINUX_TRIGGER_SCRIPT = path.join(__dirname, '..', 'scripts', 'trigger-linux.sh');
+const LINUX_PASTE_SCRIPT = path.join(__dirname, '..', 'scripts', 'linux_paste.py');
 
 const DEFAULT_SETTINGS_FALLBACK = {
   openOnTrayHover: true,
@@ -516,19 +518,34 @@ async function runWinSendKeys(keys) {
   });
 }
 
-function tryPasteToActiveApp() {
+function tryPasteToActiveApp(modInfo = null) {
   return new Promise((resolve) => {
     if (isMac) {
       setTimeout(() => {
         const pidArg = lastExternalPid > 0 ? String(lastExternalPid) : '0';
-        runMacHelper('paste', pidArg).then(() => resolve(true));
+        runMacHelper('paste', pidArg).then(() => resolve({ pasted: true, warning: '' }));
       }, 60);
     } else if (isWin) {
       setTimeout(() => {
-        runWinSendKeys('^v').then(resolve);
+        runWinSendKeys('^v').then((ok) => resolve({ pasted: Boolean(ok), warning: '' }));
       }, 120);
+    } else if (isLinux) {
+      const tokenFilePath = path.join(app.getPath('userData'), 'linux-remote-desktop-token.json');
+      pasteOnLinux({
+        tokenFilePath,
+        pythonScriptPath: LINUX_PASTE_SCRIPT,
+      })
+        .then((res) => {
+          const modPart =
+            modInfo && typeof modInfo === 'object'
+              ? ` modReason=${modInfo.reason || 'unknown'} modWaitMs=${Number(modInfo.waitedMs) || 0}`
+              : '';
+          console.log(`[paste] linux method=${res.method} pasted=${res.pasted}${modPart}`);
+          resolve({ pasted: Boolean(res.pasted), warning: res.warning || '' });
+        })
+        .catch(() => resolve({ pasted: false, warning: '' }));
     } else {
-      resolve(false);
+      resolve({ pasted: false, warning: '' });
     }
   });
 }
@@ -1145,7 +1162,7 @@ function setupIpc() {
     return true;
   });
 
-  ipcMain.handle('app:paste-text', async (_event, { text }) => {
+  ipcMain.handle('app:paste-text', async (_event, { text, modInfo = null }) => {
     const value = text || '';
     if (!value) return { ok: false, pasted: false, warning: '' };
 
@@ -1174,8 +1191,14 @@ function setupIpc() {
       }
     }
 
-    const pasted = await tryPasteToActiveApp();
-    return { ok: true, pasted, warning: '' };
+    const { pasted, warning } = await tryPasteToActiveApp(modInfo);
+    if (!pasted && warning && mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+      lastPopupOpenAt = Date.now();
+      popupSawFocus = false;
+      mainWindow.show();
+      mainWindow.focus();
+    }
+    return { ok: true, pasted, warning: warning || '' };
   });
 
   ipcMain.handle('app:read-clipboard', () => {
