@@ -26,6 +26,9 @@
     "directories": {
       "output": "dist"
     },
+    "asarUnpack": [
+      "scripts/**"
+    ],
     "mac": {
       "category": "public.app-category.utilities",
       "target": [

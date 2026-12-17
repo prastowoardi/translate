@@ -30,9 +30,9 @@ function findExecutable(name, env = process.env, existsSyncFn = fs.existsSync) {
     return existsSyncFn(name) ? name : '';
   }
   const pathEnv = env.PATH || '';
-  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  const dirs = pathEnv.split(':').filter(Boolean);
   for (const dir of dirs) {
-    const candidate = path.join(dir, name);
+    const candidate = path.posix.join(dir, name);
     try {
       if (existsSyncFn(candidate)) {
         return candidate;

@@ -33,8 +33,14 @@ const RELAUNCH_OPEN_FLAG = '--relaunch-open';
 const LINUX_TRIGGER_FLAG = '--trigger-translate';
 const REOPEN_MARKER_FILE = '.reopen-popup';
 const MAC_LAUNCHD_LABEL = 'com.translate.app';
-const LINUX_TRIGGER_SCRIPT = path.join(__dirname, '..', 'scripts', 'trigger-linux.sh');
-const LINUX_PASTE_SCRIPT = path.join(__dirname, '..', 'scripts', 'linux_paste.py');
+
+function resolveScriptPath(...segments) {
+  const base = path.join(__dirname, '..', ...segments);
+  return app.isPackaged ? base.replace(/app\.asar([\\/])/, 'app.asar.unpacked$1') : base;
+}
+
+const LINUX_TRIGGER_SCRIPT = resolveScriptPath('scripts', 'trigger-linux.sh');
+const LINUX_PASTE_SCRIPT = resolveScriptPath('scripts', 'linux_paste.py');
 
 const DEFAULT_SETTINGS_FALLBACK = {
   openOnTrayHover: true,
@@ -44,7 +50,6 @@ let store;
 let mainWindow = null;
 let tray = null;
 let isPinned = false;
-let hoverHideTimer = null;
 let lastBlurHideAt = 0;
 let lastPopupOpenAt = 0;
 let focusGuardTimer = null;
@@ -52,8 +57,9 @@ let isProbingWinFocus = false;
 const winFocusTracker = createWinFocusTracker();
 let clipboardWatcher = null;
 let lastObservedClipboard = '';
-let ignoreNextClipboardChange = false;
+let isCapturingSelection = false;
 let lastExternalPid = 0;
+let lastExternalHwnd = 0;
 let isOpeningPopup = false;
 let isRestarting = false;
 let popupSawFocus = false;
@@ -246,6 +252,7 @@ function hideMainWindowFromFocusLoss() {
 
 function hideOnOutsideFocusLoss() {
   if (Date.now() - lastPopupOpenAt < 500) return;
+  if (isWin && (winHelperDaemon.isRunning() || !popupSawFocus)) return;
   if (isLinux && !popupSawFocus) return;
   if (mainWindow && mainWindow.webContents && mainWindow.webContents.isDevToolsFocused()) return;
   if (!isPinned && mainWindow && mainWindow.isVisible() && !mainWindow.isFocused()) {
@@ -264,6 +271,10 @@ function stopFocusGuard() {
 async function pollWindowsFocusAndOutsideClick() {
   if (!isWin || isProbingWinFocus || !mainWindow || !mainWindow.isVisible() || isPinned) return;
   if (mainWindow.webContents && mainWindow.webContents.isDevToolsFocused()) return;
+  if (!winHelperDaemon.isRunning()) {
+    winHelperDaemon.start();
+    return;
+  }
 
   const winHwnd = getMainWindowHwnd();
   if (!winHwnd) return;
@@ -271,7 +282,7 @@ async function pollWindowsFocusAndOutsideClick() {
   const openedAt = lastPopupOpenAt;
   isProbingWinFocus = true;
   try {
-    const raw = await winHelperDaemon.request('probe', String(winHwnd), 350);
+    const raw = await winHelperDaemon.request('probe', String(winHwnd), 1000);
     if (!raw || openedAt !== lastPopupOpenAt || !mainWindow || !mainWindow.isVisible() || isPinned) {
       return;
     }
@@ -423,9 +434,9 @@ function createJsonLineDaemon({ name, enabled, getSpawnSpec }) {
   };
 }
 
-const MAC_SELECTION_SCRIPT = path.join(__dirname, '..', 'scripts', 'mac_selection.py');
+const MAC_SELECTION_SCRIPT = resolveScriptPath('scripts', 'mac_selection.py');
 const MAC_PYTHON_BIN = isMac && fs.existsSync('/usr/bin/python3') ? '/usr/bin/python3' : 'python3';
-const WIN_HELPER_SCRIPT = path.join(__dirname, '..', 'scripts', 'win_helper.ps1');
+const WIN_HELPER_SCRIPT = resolveScriptPath('scripts', 'win_helper.ps1');
 
 const macHelperDaemon = createJsonLineDaemon({
   name: 'mac-helper',
@@ -498,9 +509,9 @@ async function runWinSendKeys(keys) {
   const psScript = [
     'try {',
     "  Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class WinKeys { [DllImport(\"user32.dll\")] public static extern short GetAsyncKeyState(int vKey); }'",
-    '  $deadline = [DateTime]::UtcNow.AddMilliseconds(550)',
+    '  $deadline = [DateTime]::UtcNow.AddMilliseconds(1200)',
     '  while ([DateTime]::UtcNow -lt $deadline) {',
-    '    $held = (([WinKeys]::GetAsyncKeyState(0x10) -band 0x8000) -ne 0) -or (([WinKeys]::GetAsyncKeyState(0x11) -band 0x8000) -ne 0) -or (([WinKeys]::GetAsyncKeyState(0x12) -band 0x8000) -ne 0) -or (([WinKeys]::GetAsyncKeyState(0x5B) -band 0x8000) -ne 0) -or (([WinKeys]::GetAsyncKeyState(0x5C) -band 0x8000) -ne 0)',
+    '    $held = (([WinKeys]::GetAsyncKeyState(0x0D) -band 0x8000) -ne 0) -or (([WinKeys]::GetAsyncKeyState(0x10) -band 0x8000) -ne 0) -or (([WinKeys]::GetAsyncKeyState(0x11) -band 0x8000) -ne 0) -or (([WinKeys]::GetAsyncKeyState(0x12) -band 0x8000) -ne 0) -or (([WinKeys]::GetAsyncKeyState(0x5B) -band 0x8000) -ne 0) -or (([WinKeys]::GetAsyncKeyState(0x5C) -band 0x8000) -ne 0)',
     '    if (-not $held) { break }',
     '    Start-Sleep -Milliseconds 15',
     '  }',
@@ -512,7 +523,7 @@ async function runWinSendKeys(keys) {
     execFile(
       'powershell',
       ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psScript],
-      { timeout: 4000, windowsHide: true },
+      { timeout: 8000, windowsHide: true },
       (err) => resolve(!err)
     );
   });
@@ -526,9 +537,16 @@ function tryPasteToActiveApp(modInfo = null) {
         runMacHelper('paste', pidArg).then(() => resolve({ pasted: true, warning: '' }));
       }, 60);
     } else if (isWin) {
-      setTimeout(() => {
-        runWinSendKeys('^v').then((ok) => resolve({ pasted: Boolean(ok), warning: '' }));
-      }, 120);
+      setTimeout(async () => {
+        const pasteArg = `${lastExternalHwnd || 0},${process.pid}`;
+        const daemonOut = await winHelperDaemon.request('paste', pasteArg, 4000);
+        if (daemonOut !== null) {
+          resolve({ pasted: daemonOut === '1', warning: '' });
+          return;
+        }
+        const ok = await runWinSendKeys('^v');
+        resolve({ pasted: Boolean(ok), warning: '' });
+      }, 80);
     } else if (isLinux) {
       const tokenFilePath = path.join(app.getPath('userData'), 'linux-remote-desktop-token.json');
       pasteOnLinux({
@@ -593,14 +611,10 @@ function syncClipboardWatcher() {
   if (clipboardWatcher) return;
 
   clipboardWatcher = setInterval(() => {
+    if (isCapturingSelection) return;
     const current = clipboard.readText() || '';
     if (current === lastObservedClipboard) return;
     lastObservedClipboard = current;
-
-    if (ignoreNextClipboardChange) {
-      ignoreNextClipboardChange = false;
-      return;
-    }
 
     const trimmed = current.trim();
     if (!trimmed || trimmed.length > 4000) return;
@@ -651,28 +665,34 @@ async function captureSelectedText({ preCapturedAx = null } = {}) {
   const hasNonText = formats.some((f) => !f.startsWith('text/'));
   const prevText = clipboard.readText();
 
-  if (hasNonText) {
-    const after = await copySelectionWithFallback(prevText, true);
-    return { text: after, warning: '' };
+  isCapturingSelection = true;
+  try {
+    if (hasNonText) {
+      const after = await copySelectionWithFallback(prevText, true);
+      if (after) {
+        lastObservedClipboard = clipboard.readText() || after;
+      }
+      return { text: after, warning: '' };
+    }
+
+    const sentinel = `__moon_sel_${Date.now()}__`;
+    clipboard.writeText(sentinel);
+    lastObservedClipboard = clipboard.readText() || '';
+
+    const after = await copySelectionWithFallback(sentinel, false);
+
+    if (after) {
+      lastObservedClipboard = clipboard.readText() || after;
+      return { text: after, warning: '' };
+    }
+
+    // Nothing was selected: restore previous clipboard
+    clipboard.writeText(prevText || '');
+    lastObservedClipboard = clipboard.readText() || '';
+    return { text: '', warning: '' };
+  } finally {
+    isCapturingSelection = false;
   }
-
-  const sentinel = `__moon_sel_${Date.now()}__`;
-  ignoreNextClipboardChange = true;
-  lastObservedClipboard = sentinel;
-  clipboard.writeText(sentinel);
-
-  const after = await copySelectionWithFallback(sentinel, false);
-
-  if (after) {
-    lastObservedClipboard = after;
-    return { text: after, warning: '' };
-  }
-
-  // Nothing was selected: restore previous clipboard
-  ignoreNextClipboardChange = true;
-  lastObservedClipboard = prevText || '';
-  clipboard.writeText(prevText || '');
-  return { text: '', warning: '' };
 }
 
 async function openPopup({ mode = 'read', captureSelection = false, autoTranslate = false, fromTray = false } = {}) {
@@ -704,6 +724,19 @@ async function openPopup({ mode = 'read', captureSelection = false, autoTranslat
         }
       } catch {
         // Ignore frontmost detection failure
+      }
+    }
+
+    if (isWin && (!mainWindow.isVisible() || !mainWindow.isFocused())) {
+      winHelperDaemon.start();
+      try {
+        const fgRaw = await winHelperDaemon.request('fg', '', 250);
+        const fgNum = Number(fgRaw);
+        if (fgNum && fgNum !== getMainWindowHwnd()) {
+          lastExternalHwnd = fgNum;
+        }
+      } catch {
+        // Ignore foreground lookup failure
       }
     }
 
@@ -756,6 +789,16 @@ async function openPopup({ mode = 'read', captureSelection = false, autoTranslat
         }
       }
     }, 120);
+    if (isWin) {
+      setTimeout(() => {
+        if (mainWindow && mainWindow.isVisible() && Date.now() - lastPopupOpenAt < 500 && !winFocusTracker.hasSawOsFocus()) {
+          focusWindowsPopup();
+          if (!mainWindow.isFocused()) {
+            mainWindow.focus();
+          }
+        }
+      }, 280);
+    }
 
     mainWindow.webContents.send('popup:opened', {
       mode,
@@ -780,9 +823,9 @@ function buildTrayMenu() {
     { type: 'separator' },
     {
       label: 'Settings & Bahasa',
-      click: () => {
-        openPopup({ mode: 'read', autoTranslate: false });
-        if (mainWindow) {
+      click: async () => {
+        await openPopup({ mode: 'read', autoTranslate: false });
+        if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('popup:open-settings');
         }
       },
@@ -1128,10 +1171,7 @@ function setupIpc() {
     const updated = store.saveSettings(sanitized);
 
     let shortcutWarnings = [];
-    if (
-      partial.shortcutTranslate !== undefined && partial.shortcutTranslate !== prev.shortcutTranslate ||
-      partial.shortcutReply !== undefined && partial.shortcutReply !== prev.shortcutReply
-    ) {
+    if (partial.shortcutTranslate !== undefined && partial.shortcutTranslate !== prev.shortcutTranslate) {
       shortcutWarnings = registerShortcuts(updated);
     }
 
@@ -1153,9 +1193,8 @@ function setupIpc() {
   });
 
   ipcMain.handle('app:copy-text', (_event, { text, hideAfter = false }) => {
-    ignoreNextClipboardChange = true;
-    lastObservedClipboard = text || '';
     clipboard.writeText(text || '');
+    lastObservedClipboard = clipboard.readText() || '';
     if (hideAfter && !isPinned && mainWindow) {
       mainWindow.hide();
     }
@@ -1166,9 +1205,8 @@ function setupIpc() {
     const value = text || '';
     if (!value) return { ok: false, pasted: false, warning: '' };
 
-    ignoreNextClipboardChange = true;
-    lastObservedClipboard = value;
     clipboard.writeText(value);
+    lastObservedClipboard = clipboard.readText() || '';
 
     if (isMac && !systemPreferences.isTrustedAccessibilityClient(false)) {
       systemPreferences.isTrustedAccessibilityClient(true);
@@ -1240,6 +1278,7 @@ function setupIpc() {
 }
 
 app.whenReady().then(() => {
+  if (!gotTheLock) return;
   if (isMac && app.dock) {
     app.dock.hide();
   }
@@ -1266,7 +1305,6 @@ app.whenReady().then(() => {
     const s = store.getSettings();
     const hoverEnabled = s.openOnTrayHover !== undefined ? s.openOnTrayHover : DEFAULT_SETTINGS_FALLBACK.openOnTrayHover;
     if (!hoverEnabled) return;
-    clearTimeout(hoverHideTimer);
     if (mainWindow && !mainWindow.isVisible()) {
       openPopup({ mode: 'read', autoTranslate: false, fromTray: true });
     }

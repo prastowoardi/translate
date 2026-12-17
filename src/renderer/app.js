@@ -377,6 +377,15 @@ function renderHistory() {
       el.explanationBox.classList.add('hidden');
       el.outputCard.classList.remove('hidden');
       state.lastTranslation = item.translatedText;
+      state.lastResultMeta = {
+        sourceText: item.sourceText,
+        translatedText: item.translatedText,
+        sourceLang: item.sourceLang || 'auto',
+        targetLang: item.targetLang || 'id-en-auto',
+        engine: item.engine || 'gemini',
+        tone: item.tone || state.tone,
+        saved: true,
+      };
       switchView('translator');
     });
 
@@ -628,6 +637,7 @@ function attachEvents() {
   });
 
   el.sourceInput.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     const pasteAccel = state.settings?.shortcutPasteToChat || 'CommandOrControl+Shift+Enter';
     if (matchesShortcut(e, pasteAccel)) {
       return;
@@ -697,13 +707,18 @@ function attachEvents() {
       el.btnPasteChat.textContent = 'Menempel...';
     }
     try {
-      if (!state.lastTranslation) {
-        const text = el.sourceInput.value.trim();
-        if (!text) return;
+      const currentInput = el.sourceInput.value.trim();
+      if (!currentInput) return;
+      const isStale =
+        !state.lastTranslation ||
+        state.isTranslating ||
+        !state.lastResultMeta ||
+        state.lastResultMeta.sourceText !== currentInput;
+      if (isStale) {
         clearTimeout(typeTranslateTimer);
         await runTranslation({ saveHistory: true });
       }
-      if (!state.lastTranslation) return;
+      if (!state.lastTranslation || state.lastResultMeta?.sourceText !== currentInput) return;
       await persistLiveHistoryIfNeeded();
       const modInfo = await modReleasePromise;
       const res = await window.translateApi.pasteText(state.lastTranslation, modInfo);
@@ -848,6 +863,7 @@ function attachEvents() {
   });
 
   document.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (document.activeElement && document.activeElement.classList.contains('recording')) {
       return;
     }
